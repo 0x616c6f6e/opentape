@@ -2291,3 +2291,121 @@ body,
   align-items: center;
   justify-content: center;
 }
+
+/* 4-Tier AI Selector & Translator Config */
+.tv-ai-tierbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.tv-ai-tier-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tv-ai-tier-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.tv-ai-tier-pill:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.tv-ai-tier-pill.active {
+  border-color: var(--accent);
+  background: var(--bg-active);
+}
+
+.tv-ai-tier-code {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-bright);
+}
+
+.tv-ai-tier-pill.active .tv-ai-tier-code {
+  color: var(--accent);
+}
+
+.tv-ai-tier-model {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.tv-tier-config-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.tv-tier-slot {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  cursor: pointer;
+  transition: border-color 0.12s ease;
+}
+
+.tv-tier-slot.focused {
+  border-color: var(--accent);
+  background: var(--bg-active);
+}
+
+.tv-tier-slot.translator {
+  border-color: rgba(38, 166, 154, 0.35);
+}
+
+.tv-tier-slot.translator.focused {
+  border-color: var(--up);
+}
+
+.tv-tier-slot-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tv-tier-slot-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(41, 98, 255, 0.16);
+  color: #5b8cff;
+}
+
+.tv-tier-slot-badge.translator {
+  background: rgba(38, 166, 154, 0.16);
+  color: #26a69a;
+}
+
+.tv-tier-slot-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.tv-news-ai-trace {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}

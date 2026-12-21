@@ -364,10 +364,10 @@ export const NewsMonitorPanel: React.FC<NewsMonitorPanelProps> = ({
             className="tv-wl-chip"
             style={{ color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 3 }}
             onClick={() => onBatchAnalyzeTop(filteredArticles.slice(0, 5))}
-            title={aiConfigured ? '用 AI 批量生成前 5 条新闻的中文摘要与影响评分' : '点击配置 AI Key 后启用'}
+            title={aiConfigured ? '使用 L1 极速模型英文评估 + 翻译模型批量解读前 5 条新闻' : '点击配置 AI Key 后启用'}
           >
             <Sparkles size={12} />
-            <span>AI 解读</span>
+            <span>L1 批量筛</span>
           </button>
 
           {newCount > 0 && (
@@ -484,7 +484,9 @@ export const NewsMonitorPanel: React.FC<NewsMonitorPanelProps> = ({
                   <div className="tv-news-ai-head">
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                       <Sparkles size={11} style={{ color: 'var(--accent)' }} />
-                      <span>AI 影响 {aiInsights[item.id].impactScore}/10</span>
+                      <span>
+                        {aiInsights[item.id].tier} · 影响 {aiInsights[item.id].impactScore}/10
+                      </span>
                       <span>· {aiInsights[item.id].novelty}</span>
                     </span>
                     <span
@@ -507,6 +509,12 @@ export const NewsMonitorPanel: React.FC<NewsMonitorPanelProps> = ({
                   {aiInsights[item.id].reason && (
                     <div className="tv-news-ai-reason">{aiInsights[item.id].reason}</div>
                   )}
+                  <div className="tv-news-ai-trace">
+                    {aiInsights[item.id].model}
+                    {aiInsights[item.id].translatorModel
+                      ? ` → 译 ${aiInsights[item.id].translatorModel}`
+                      : ''}
+                  </div>
                 </div>
               )}
 

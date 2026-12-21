@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   AI_PROVIDER_PRESETS,
+  AI_TIERS,
   AIProviderPreset,
   AppSettings,
   DEFAULT_SETTINGS,
@@ -77,6 +78,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [activeModelSlot, setActiveModelSlot] = useState<
+    'aiModelFast' | 'aiModelStandard' | 'aiModelDeep' | 'aiModelFlagship' | 'aiModelTranslator'
+  >('aiModelStandard');
   const [jevTesting, setJevTesting] = useState(false);
   const [jevTestMsg, setJevTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -160,7 +164,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     onUpdate({
       aiProvider: presetId,
       aiBaseUrl: meta.defaultBaseUrl,
-      aiModel: meta.defaultModel,
+      aiModel: meta.tierDefaults.aiModelStandard,
+      ...meta.tierDefaults,
     });
   };
 
@@ -189,10 +194,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       const res = await testAIConnection({
         aiBaseUrl: settings.aiBaseUrl,
-        aiModel: settings.aiModel,
+        aiModel: settings.aiModelStandard || settings.aiModel,
         aiApiKey: drafts.aiApiKey.trim(),
       });
-      setAiTestMsg({ ok: true, text: `连通成功 · 模型 ${res.model} (${res.ms}ms)` });
+      setAiTestMsg({ ok: true, text: `连通成功 · L2 模型 ${res.model} (${res.ms}ms)` });
     } catch (err) {
       setAiTestMsg({ ok: false, text: err instanceof Error ? err.message : 'AI 接口连接失败' });
     } finally {
@@ -819,27 +824,81 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="tv-setting-block">
-                  <div className="tv-setting-label">模型名称（Model）</div>
-                  <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-                    <input
-                      className="tv-input"
-                      value={settings.aiModel}
-                      onChange={(e) => onUpdate({ aiModel: e.target.value })}
-                      placeholder="例如 deepseek-chat / gemini-3.5-flash-lite / gpt-4o-mini"
-                    />
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div>
+                      <div className="tv-setting-label">4 级任务模型分层 + 独立翻译模型</div>
+                      <div className="tv-setting-desc">
+                        先点选下方任意输入框，再点「拉取模型」里的标签即可一键填入对应档位
+                      </div>
+                    </div>
                     <button
                       className="tv-btn active"
-                      style={{ height: 32, padding: '0 10px' }}
+                      style={{ height: 30, padding: '0 10px', flexShrink: 0 }}
                       disabled={fetchingModels}
                       onClick={handleFetchModels}
-                      title="从当前 API 实时拉取你的 Key 可用的模型列表"
+                      title="从当前 API 实时拉取你的 Key 可用的对话模型"
                     >
-                      {fetchingModels ? '拉取中' : '拉取模型'}
+                      {fetchingModels ? '拉取中...' : '拉取可用模型'}
                     </button>
                   </div>
-                  <div className="tv-preset-row">
+
+                  <div className="tv-tier-config-grid">
+                    {AI_TIERS.map((tier) => {
+                      const val = settings[tier.settingKey];
+                      const isFocused = activeModelSlot === tier.settingKey;
+                      return (
+                        <div
+                          key={tier.id}
+                          className={`tv-tier-slot ${isFocused ? 'focused' : ''}`}
+                          onClick={() => setActiveModelSlot(tier.settingKey)}
+                        >
+                          <div className="tv-tier-slot-head">
+                            <span className="tv-tier-slot-badge">{tier.shortLabel}</span>
+                            <span className="tv-tier-slot-desc">{tier.desc}</span>
+                          </div>
+                          <input
+                            className="tv-input"
+                            style={{ height: 30, marginTop: 4 }}
+                            value={val}
+                            onFocus={() => setActiveModelSlot(tier.settingKey)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              onUpdate(
+                                tier.settingKey === 'aiModelStandard'
+                                  ? { aiModelStandard: nextVal, aiModel: nextVal }
+                                  : { [tier.settingKey]: nextVal }
+                              );
+                            }}
+                          />
+                        </div>
+                      );
+                    })}
+
+                    <div
+                      className={`tv-tier-slot translator ${
+                        activeModelSlot === 'aiModelTranslator' ? 'focused' : ''
+                      }`}
+                      onClick={() => setActiveModelSlot('aiModelTranslator')}
+                    >
+                      <div className="tv-tier-slot-head">
+                        <span className="tv-tier-slot-badge translator">🌐 翻译模型</span>
+                        <span className="tv-tier-slot-desc">
+                          专职将英文推理结果精准译为中文财经术语（推荐便宜快速的轻量档）
+                        </span>
+                      </div>
+                      <input
+                        className="tv-input"
+                        style={{ height: 30, marginTop: 4 }}
+                        value={settings.aiModelTranslator}
+                        onFocus={() => setActiveModelSlot('aiModelTranslator')}
+                        onChange={(e) => onUpdate({ aiModelTranslator: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="tv-preset-row" style={{ marginTop: 8 }}>
                     <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                      {fetchedModels.length > 0 ? '实时可用模型：' : '推荐模型：'}
+                      {fetchedModels.length > 0 ? '点选填入当前选中档位：' : '推荐模型（点选填入）：'}
                     </span>
                     {(fetchedModels.length > 0
                       ? fetchedModels
@@ -848,12 +907,54 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <button
                         key={m}
                         className="tv-preset-chip"
-                        onClick={() => onUpdate({ aiModel: m })}
+                        onClick={() =>
+                          onUpdate(
+                            activeModelSlot === 'aiModelStandard'
+                              ? { aiModelStandard: m, aiModel: m }
+                              : { [activeModelSlot]: m }
+                          )
+                        }
                       >
                         {m}
                       </button>
                     ))}
                   </div>
+                </div>
+
+                <div className="tv-setting-row">
+                  <div>
+                    <div className="tv-setting-label">默认使用英语进行推理</div>
+                    <div className="tv-setting-desc">
+                      以华尔街英文金融语境执行 K 线与财报推理，显著提升美股与加密分析准确度
+                    </div>
+                  </div>
+                  <button
+                    role="switch"
+                    aria-checked={settings.aiReasoningInEnglish}
+                    className={`tv-switch ${settings.aiReasoningInEnglish ? 'on' : ''}`}
+                    onClick={() =>
+                      onUpdate({ aiReasoningInEnglish: !settings.aiReasoningInEnglish })
+                    }
+                  >
+                    <span className="tv-switch-thumb" />
+                  </button>
+                </div>
+
+                <div className="tv-setting-row">
+                  <div>
+                    <div className="tv-setting-label">启用独立翻译 AI 转为中文</div>
+                    <div className="tv-setting-desc">
+                      英文推理完成后自动交给「翻译模型」输出专业中文，同时保留英文原版可折叠核对
+                    </div>
+                  </div>
+                  <button
+                    role="switch"
+                    aria-checked={settings.aiTranslateToZh}
+                    className={`tv-switch ${settings.aiTranslateToZh ? 'on' : ''}`}
+                    onClick={() => onUpdate({ aiTranslateToZh: !settings.aiTranslateToZh })}
+                  >
+                    <span className="tv-switch-thumb" />
+                  </button>
                 </div>
 
                 <div className="tv-setting-block">
@@ -863,15 +964,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     style={{ marginTop: 4 }}
                     value={settings.aiBaseUrl}
                     onChange={(e) => onUpdate({ aiBaseUrl: e.target.value })}
-                    placeholder="https://api.deepseek.com/v1"
+                    placeholder="https://api.openai.com/v1"
                   />
                 </div>
 
                 <div className="tv-setting-row">
                   <div>
-                    <div className="tv-setting-label">新抓取目标新闻自动 AI 评分</div>
+                    <div className="tv-setting-label">新抓取目标新闻自动 L1 极速评分</div>
                     <div className="tv-setting-desc">
-                      后台监控发现突发新闻时自动调用 AI 生成中文摘要与 1-10 影响分
+                      后台监控发现突发新闻时自动用 L1 极速模型英文评估并翻译摘要
                     </div>
                   </div>
                   <button

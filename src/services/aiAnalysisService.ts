@@ -7,7 +7,7 @@ import {
   TickerData,
   Timeframe,
 } from '../types/market';
-import { AppSettings } from '../types/settings';
+import { AITier, AppSettings, getModelForTier } from '../types/settings';
 import { calculateBollingerBands, calculateEMA, calculateSMA } from './indicators';
 import { NewsArticle } from './newsMonitorService';
 
@@ -18,11 +18,15 @@ export interface AIChatMessage {
 
 export interface AINewsInsight {
   zhSummary: string;
+  enSummary?: string;
   sentiment: 'bullish' | 'bearish' | 'neutral';
   impactScore: number; // 1-10
   novelty: string;
   reason: string;
-  model?: string;
+  enReason?: string;
+  tier: AITier;
+  model: string;
+  translatorModel?: string;
 }
 
 export interface AIChatResponse {
@@ -32,18 +36,30 @@ export interface AIChatResponse {
   ms: number;
 }
 
+export interface TieredAnalysisResult {
+  content: string; // Final display text (ZH if translated, otherwise EN)
+  englishContent?: string; // Original English reasoning when translated
+  reasoning?: string;
+  tier: AITier;
+  reasoningModel: string;
+  reasoningMs: number;
+  translatorModel?: string;
+  translatorMs?: number;
+}
+
 export async function callAIChat(
   messages: AIChatMessage[],
-  settings: Pick<AppSettings, 'aiBaseUrl' | 'aiApiKey' | 'aiModel'>,
+  config: { aiBaseUrl: string; aiApiKey?: string; aiModel: string },
   temperature = 0.25
 ): Promise<AIChatResponse> {
   const res = await fetch('/api/ai/chat', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      baseUrl: settings.aiBaseUrl,
-      apiKey: settings.aiApiKey,
-      model: settings.aiModel,
+      baseUrl: config.aiBaseUrl,
+      apiKey: config.aiApiKey ?? '',
+      model: config.aiModel,
       messages,
       temperature,
     }),
@@ -59,7 +75,7 @@ export async function testAIConnection(
   settings: Pick<AppSettings, 'aiBaseUrl' | 'aiApiKey' | 'aiModel'>
 ): Promise<{ ok: true; ms: number; model: string }> {
   const res = await callAIChat(
-    [{ role: 'user', content: '只回复两个字母: OK' }],
+    [{ role: 'user', content: 'Reply with OK only.' }],
     settings,
     0
   );
@@ -100,47 +116,176 @@ function extractJsonObject(raw: string): Record<string, unknown> {
   return JSON.parse(cleaned.slice(start, end + 1));
 }
 
-export async function analyzeNewsWithAI(
-  article: NewsArticle,
-  settings: Pick<AppSettings, 'aiBaseUrl' | 'aiApiKey' | 'aiModel'>
-): Promise<AINewsInsight> {
-  const systemPrompt = `你是一名华尔街买方机构的事件驱动新闻分析师。请严格只输出一个 JSON 对象，不要输出任何额外文字或解释。
-JSON 字段格式：
-{
-  "zhSummary": "一句话精准中文核心摘要（不超过40字）",
-  "sentiment": "bullish 或 bearish 或 neutral",
-  "impactScore": 1到10的整数（1-3为噪音/水文，4-6为一般关注，7-8为重要基本面/资金催化，9-10为重大突发冲击）,
-  "novelty": "突发新事件 或 进展更新 或 观点评论",
-  "reason": "一句简短影响逻辑（如预期差、估值、政策或基本面逻辑，不超过50字）"
-}`;
+const FINANCIAL_TRANSLATOR_SYSTEM_PROMPT = `You are a senior institutional financial translator (English to Simplified Chinese).
+Translate the user's equity/crypto trading analysis into crisp, professional Simplified Chinese using standard financial desk terminology (e.g., 支撑位/阻力位, 均线多头/空头排列, 缩量回调, 放量突破, 布林带上/中/下轨, 预期差, 业绩指引).
+Rules:
+- Preserve ALL ticker symbols (NVDA, BTC/USDT, etc.), exact numbers, prices, percentages, timeframes, indicator codes (MA7/MA25/MA99/EMA20/BOLL), and Markdown structure verbatim.
+- Do NOT add extra opinions, disclaimers, or commentary. Output ONLY the translated Chinese text.`;
 
-  const userPrompt = `标的：${article.symbol} (${article.market === 'us' ? '美股' : '加密货币'})
-来源：${article.source}
-标题：${article.title}
-摘要：${article.summary || '无'}`;
+export async function translateFinancialText(
+  englishText: string,
+  settings: AppSettings
+): Promise<{ text: string; model: string; ms: number }> {
+  const translatorModel = (
+    settings.aiModelTranslator ||
+    settings.aiModelFast ||
+    settings.aiModelStandard ||
+    settings.aiModel
+  ).trim();
 
   const resp = await callAIChat(
     [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
+      { role: 'system', content: FINANCIAL_TRANSLATOR_SYSTEM_PROMPT },
+      { role: 'user', content: englishText },
     ],
-    settings,
+    {
+      aiBaseUrl: settings.aiBaseUrl,
+      aiApiKey: settings.aiApiKey,
+      aiModel: translatorModel,
+    },
+    0.1
+  );
+
+  return {
+    text: resp.content.trim() || englishText,
+    model: resp.model,
+    ms: resp.ms,
+  };
+}
+
+/**
+ * Two-stage News Analysis:
+ * Stage 1: English institutional event-driven reasoning using the requested Tier model (L1 batch / L2 single).
+ * Stage 2: Dedicated Translator model converts summary & rationale into crisp Chinese (if enabled).
+ */
+export async function analyzeNewsWithAI(
+  article: NewsArticle,
+  settings: AppSettings,
+  tier: AITier = 'L2'
+): Promise<AINewsInsight> {
+  const reasoningModel = getModelForTier(settings, tier);
+  const useEnglishPipeline = settings.aiReasoningInEnglish;
+
+  if (!useEnglishPipeline) {
+    const zhSystem = `你是一名华尔街买方机构的事件驱动新闻分析师。请严格只输出一个 JSON 对象：
+{
+  "zhSummary": "一句话精准中文核心摘要（不超过40字）",
+  "sentiment": "bullish 或 bearish 或 neutral",
+  "impactScore": 1到10的整数,
+  "novelty": "突发新事件 或 进展更新 或 观点评论",
+  "reason": "一句简短影响逻辑（不超过50字）"
+}`;
+    const resp = await callAIChat(
+      [
+        { role: 'system', content: zhSystem },
+        {
+          role: 'user',
+          content: `标的：${article.symbol} (${article.market === 'us' ? '美股' : '加密货币'})\n来源：${article.source}\n标题：${article.title}\n摘要：${article.summary || '无'}`,
+        },
+      ],
+      { aiBaseUrl: settings.aiBaseUrl, aiApiKey: settings.aiApiKey, aiModel: reasoningModel },
+      0.15
+    );
+    const parsed = extractJsonObject(resp.content);
+    const sRaw = String(parsed.sentiment ?? 'neutral').toLowerCase();
+    return {
+      zhSummary: String(parsed.zhSummary ?? article.title).trim(),
+      sentiment: sRaw === 'bullish' || sRaw === 'bearish' ? sRaw : 'neutral',
+      impactScore: Math.max(1, Math.min(10, Math.round(Number(parsed.impactScore) || 5))),
+      novelty: String(parsed.novelty ?? '进展更新').trim(),
+      reason: String(parsed.reason ?? '').trim(),
+      tier,
+      model: resp.model,
+    };
+  }
+
+  // Stage 1: Reason strictly in English
+  const enSystem = `You are a Wall Street buy-side event-driven analyst. Evaluate this news item strictly in English and return ONLY one valid JSON object with no extra prose:
+{
+  "summary": "Concise 1-sentence factual takeaway (max 25 words)",
+  "sentiment": "bullish" | "bearish" | "neutral",
+  "impactScore": integer 1-10 (1-3 noise/recap, 4-6 moderate watch, 7-8 material fundamental/flow catalyst, 9-10 major breaking shock),
+  "novelty": "Breaking" | "Update" | "Opinion",
+  "reason": "Concise market-impact rationale focusing on expectations vs reality, valuation, guidance, or liquidity (max 35 words)"
+}`;
+
+  const enUser = `Asset: ${article.symbol} (${article.market === 'us' ? 'US Equity' : 'Crypto Spot'})
+Source: ${article.source}
+Headline: ${article.title}
+Summary: ${article.summary || 'N/A'}`;
+
+  const stage1 = await callAIChat(
+    [
+      { role: 'system', content: enSystem },
+      { role: 'user', content: enUser },
+    ],
+    { aiBaseUrl: settings.aiBaseUrl, aiApiKey: settings.aiApiKey, aiModel: reasoningModel },
     0.15
   );
 
-  const parsed = extractJsonObject(resp.content);
+  const parsed = extractJsonObject(stage1.content);
   const sentimentRaw = String(parsed.sentiment ?? 'neutral').toLowerCase();
   const sentiment: 'bullish' | 'bearish' | 'neutral' =
     sentimentRaw === 'bullish' || sentimentRaw === 'bearish' ? sentimentRaw : 'neutral';
-  const score = Math.max(1, Math.min(10, Math.round(Number(parsed.impactScore) || 5)));
+  const impactScore = Math.max(1, Math.min(10, Math.round(Number(parsed.impactScore) || 5)));
+  const enSummary = String(parsed.summary ?? article.title).trim();
+  const enReason = String(parsed.reason ?? '').trim();
+  const enNovelty = String(parsed.novelty ?? 'Update').trim();
+
+  const noveltyZhMap: Record<string, string> = {
+    breaking: '突发新事件',
+    update: '进展更新',
+    opinion: '观点评论',
+  };
+  let zhSummary = enSummary;
+  let zhReason = enReason;
+  let novelty = noveltyZhMap[enNovelty.toLowerCase()] ?? enNovelty;
+  let translatorModel: string | undefined;
+
+  // Stage 2: Dedicated translation model (EN -> ZH)
+  if (settings.aiTranslateToZh) {
+    try {
+      const tModel = (
+        settings.aiModelTranslator ||
+        settings.aiModelFast ||
+        settings.aiModelStandard ||
+        settings.aiModel
+      ).trim();
+      const transResp = await callAIChat(
+        [
+          {
+            role: 'system',
+            content:
+              'You are a concise financial translator (EN -> Simplified Chinese). Return ONLY a valid JSON object: {"zhSummary":"...","zhReason":"..."}. Preserve tickers and numbers verbatim.',
+          },
+          {
+            role: 'user',
+            content: JSON.stringify({ summary: enSummary, reason: enReason }),
+          },
+        ],
+        { aiBaseUrl: settings.aiBaseUrl, aiApiKey: settings.aiApiKey, aiModel: tModel },
+        0.1
+      );
+      const tJson = extractJsonObject(transResp.content);
+      zhSummary = String(tJson.zhSummary ?? enSummary).trim();
+      zhReason = String(tJson.zhReason ?? enReason).trim();
+      translatorModel = transResp.model;
+    } catch {
+      // Fallback to English if translator fails transiently
+    }
+  }
 
   return {
-    zhSummary: String(parsed.zhSummary ?? article.title).trim(),
+    zhSummary,
+    enSummary,
     sentiment,
-    impactScore: score,
-    novelty: String(parsed.novelty ?? '进展更新').trim(),
-    reason: String(parsed.reason ?? '').trim(),
-    model: resp.model,
+    impactScore,
+    novelty,
+    reason: zhReason,
+    enReason,
+    tier,
+    model: stage1.model,
+    translatorModel,
   };
 }
 
@@ -157,7 +302,7 @@ export function buildMarketContextSnapshot(params: {
   const p = info.pricePrecision;
 
   if (candles.length === 0) {
-    return `标的：${info.displayCode}（${info.name}），当前暂无已加载 K 线数据。`;
+    return `Asset: ${info.displayCode} (${info.name}), no loaded candlestick data available.`;
   }
 
   const last = candles[candles.length - 1];
@@ -199,38 +344,126 @@ export function buildMarketContextSnapshot(params: {
           .slice(0, 8)
           .map((n, idx) => `${idx + 1}. [${n.source}] ${n.title}`)
           .join('\n')
-      : '暂无近期目标新闻';
+      : 'No recent target-specific news headlines.';
 
-  return `=== 实时行情数据快照（真实数据） ===
-标的：${info.displayCode} (${info.name} · ${info.exchange} · ${market === 'us' ? '美股' : '加密货币'})
-周期：${timeframe.toUpperCase()}
-最新收盘价：${formatPrice(last.close, p)}${
+  return `=== LIVE MARKET SNAPSHOT (FACTUAL DATA) ===
+Asset: ${info.displayCode} (${info.name} | ${info.exchange} | ${market === 'us' ? 'US Equity' : 'Crypto Spot'})
+Timeframe: ${timeframe.toUpperCase()}
+Latest Close: ${formatPrice(last.close, p)}${
     ticker
-      ? ` | 涨跌幅：${ticker.changePercent24h >= 0 ? '+' : ''}${ticker.changePercent24h.toFixed(
+      ? ` | Change: ${ticker.changePercent24h >= 0 ? '+' : ''}${ticker.changePercent24h.toFixed(
           2
-        )}% | 日内/24h高低：${formatPrice(ticker.low24h, p)} ~ ${formatPrice(ticker.high24h, p)}`
+        )}% | Session/24h Range: ${formatPrice(ticker.low24h, p)} - ${formatPrice(ticker.high24h, p)}`
       : ''
   }
 
-=== 技术指标实时数值 ===
+=== REAL-TIME TECHNICAL INDICATORS ===
 - MA7: ${lastVal(sma7)} | MA25: ${lastVal(sma25)} | MA99: ${lastVal(sma99)} | EMA20: ${lastVal(ema20)}
-- BOLL(20,2): 上轨 ${lastVal(boll.upper)} | 中轨 ${lastVal(boll.middle)} | 下轨 ${lastVal(boll.lower)}
-- 近20根区间：${formatPrice(low20, p)} ~ ${formatPrice(high20, p)}
-- 近60根区间：${formatPrice(low60, p)} ~ ${formatPrice(high60, p)}
-- 量能比（近5根均量 / 近20根均量）：${volRatio}x
+- BOLL(20,2): Upper ${lastVal(boll.upper)} | Mid ${lastVal(boll.middle)} | Lower ${lastVal(boll.lower)}
+- 20-Bar Range: ${formatPrice(low20, p)} - ${formatPrice(high20, p)}
+- 60-Bar Range: ${formatPrice(low60, p)} - ${formatPrice(high60, p)}
+- Volume Ratio (5-bar avg / 20-bar avg): ${volRatio}x
 
-=== 最近 15 根 K 线 (UTC) ===
+=== LAST 15 CANDLES (UTC) ===
 ${recentBarsText}
 
-=== 近期相关目标新闻 ===
+=== RECENT TARGET NEWS ===
 ${newsText}`;
 }
 
-export const DESK_BRIEF_SYSTEM_PROMPT = `你是一名专业的机构交易台（Trading Desk）多资产分析师。用户会提供某个美股或加密货币的真实实时 K 线、技术指标数值和最新目标新闻。
-请严格基于用户提供的真实数据（绝不编造价格或指标）输出一份精炼、结构化的中文《盘面与事件简报》：
-1. **趋势与均线结构**：判断当前处于多头、空头还是震荡区间，说明价格与 MA7/25/99 及布林带的相对位置。
-2. **关键价位参考**：基于近 20/60 根高低点和均线/布林轨，给出具体的关键支撑位与阻力位数字。
-3. **量价与异动信号**：结合量能比和近期 K 线形态指出放量突破、缩量回调或背离迹象。
-4. **消息面催化剂**：提炼相关新闻中最值得警惕的利好、利空或潜在预期差（如无实质新闻请明确说明）。
-5. **风控与观察点**：给出需要重点观察的破位/站稳条件及风险提示（说明仅供参考，不构成投资建议）。
-风格要求：专业、克制、条理清晰、直击重点，避免空话套话。`;
+export function getDeskBriefSystemPrompt(tier: AITier, reasoningInEnglish: boolean): string {
+  if (!reasoningInEnglish) {
+    return `你是一名机构交易台多资产分析师（当前分析深度等级：${tier}）。请严格基于用户提供的真实行情与新闻数据（绝不编造价格），输出结构化的中文《盘面与事件简报》：
+1. **趋势与均线结构**
+2. **关键支撑位与阻力位**
+3. **量价与异动信号**
+4. **消息面催化剂与预期差**
+5. **风控与关键观察位**（注明仅供参考，不构成投资建议）。`;
+  }
+
+  const depthDirective: Record<AITier, string> = {
+    L1: 'Keep the brief ultra-concise (5 tight bullet points, under 180 words) for rapid screening.',
+    L2: 'Provide a clean, well-structured standard trading desk brief (~280 words).',
+    L3: 'Provide an in-depth institutional analysis cross-checking price structure, volume dynamics, MA/BOLL confluence, and news expectation gaps.',
+    L4: 'Provide a flagship-level institutional trading memo with explicit Bull Case, Bear Case, Key Invalidation Levels, Catalyst Timeline, and Risk-Reward Scenarios.',
+  };
+
+  return `You are a senior multi-asset institutional Trading Desk strategist (Analysis Tier: ${tier}).
+Strictly ground EVERY price, indicator, and catalyst in the factual market snapshot provided by the user—NEVER fabricate numbers.
+Reason and write strictly in crisp institutional English. ${depthDirective[tier]}
+
+Structure your brief into clearly numbered sections:
+1. **Trend & MA/BOLL Structure**: Regime (uptrend / downtrend / range-bound) and exact price positioning vs MA7, MA25, MA99, EMA20, and Bollinger Bands.
+2. **Key Support & Resistance Levels**: Concrete numeric levels anchored to the 20/60-bar highs/lows, MAs, and Bollinger Bands.
+3. **Volume & Price-Action Signals**: Interpret the 5/20 volume ratio and last 15 candles (breakout, pullback, exhaustion, or divergence).
+4. **News Catalysts & Expectation Gaps**: Synthesize material bullish/bearish drivers from the provided headlines (state explicitly if no material catalyst is present).
+5. **Risk Management & Key Watch Levels**: Concrete confirmation/invalidation levels and primary downside/upside risks (include a brief note that this is analytical commentary, not financial advice).`;
+}
+
+/**
+ * Runs a 2-stage AI Desk Brief or Follow-up turn:
+ * Stage 1 -> Selected Tier model reasons in English (default)
+ * Stage 2 -> Dedicated Translator model converts English output to Chinese (default)
+ */
+export async function runTieredDeskChat(params: {
+  messages: AIChatMessage[];
+  tier: AITier;
+  settings: AppSettings;
+  temperature?: number;
+  onStage?: (stage: 'reasoning' | 'translating', modelName: string) => void;
+}): Promise<TieredAnalysisResult> {
+  const { messages, tier, settings, temperature = 0.25, onStage } = params;
+  const reasoningModel = getModelForTier(settings, tier);
+
+  onStage?.('reasoning', reasoningModel);
+  const stage1 = await callAIChat(
+    messages,
+    {
+      aiBaseUrl: settings.aiBaseUrl,
+      aiApiKey: settings.aiApiKey,
+      aiModel: reasoningModel,
+    },
+    temperature
+  );
+
+  if (settings.aiReasoningInEnglish && settings.aiTranslateToZh) {
+    const translatorModel = (
+      settings.aiModelTranslator ||
+      settings.aiModelFast ||
+      settings.aiModelStandard ||
+      settings.aiModel
+    ).trim();
+
+    onStage?.('translating', translatorModel);
+    try {
+      const translated = await translateFinancialText(stage1.content, settings);
+      return {
+        content: translated.text,
+        englishContent: stage1.content,
+        reasoning: stage1.reasoning,
+        tier,
+        reasoningModel: stage1.model,
+        reasoningMs: stage1.ms,
+        translatorModel: translated.model,
+        translatorMs: translated.ms,
+      };
+    } catch {
+      // If translation fails, still deliver the English analysis gracefully
+      return {
+        content: stage1.content,
+        reasoning: stage1.reasoning,
+        tier,
+        reasoningModel: stage1.model,
+        reasoningMs: stage1.ms,
+      };
+    }
+  }
+
+  return {
+    content: stage1.content,
+    reasoning: stage1.reasoning,
+    tier,
+    reasoningModel: stage1.model,
+    reasoningMs: stage1.ms,
+  };
+}

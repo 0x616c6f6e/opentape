@@ -17,6 +17,7 @@ import {
   Timeframe,
 } from './types/market';
 import {
+  AITier,
   AppSettings,
   DEFAULT_SETTINGS,
   extractNonSecretPreferences,
@@ -264,7 +265,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
 
   const aiConfigured = Boolean(
     settings.aiBaseUrl.trim() &&
-      settings.aiModel.trim() &&
+      (settings.aiModelStandard.trim() || settings.aiModel.trim()) &&
       (secretStatus.aiApiKey.configured || settings.aiProvider === 'custom')
   );
 
@@ -344,14 +345,14 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
   );
 
   const handleAnalyzeNews = useCallback(
-    async (article: NewsArticle) => {
+    async (article: NewsArticle, tier: AITier = 'L2') => {
       if (!aiConfigured) {
         handleOpenSettings('ai');
         return;
       }
       setAnalyzingIds((prev) => ({ ...prev, [article.id]: true }));
       try {
-        const insight = await analyzeNewsWithAI(article, settings);
+        const insight = await analyzeNewsWithAI(article, settings, tier);
         setAiInsights((prev) => ({ ...prev, [article.id]: insight }));
       } catch (err) {
         setNewsError(err instanceof Error ? err.message : 'AI 新闻解读失败');
@@ -372,9 +373,10 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         handleOpenSettings('ai');
         return;
       }
+      // Batch news screening uses ultra-fast L1 tier + dedicated translator
       const pending = items.filter((a) => !aiInsights[a.id] && !analyzingIds[a.id]);
       for (const item of pending) {
-        await handleAnalyzeNews(item);
+        await handleAnalyzeNews(item, 'L1');
       }
     },
     [aiConfigured, aiInsights, analyzingIds, handleAnalyzeNews, handleOpenSettings]
@@ -446,7 +448,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         }
 
         if (settings.aiAutoAnalyzeNews && aiConfigured) {
-          handleAnalyzeNews(top);
+          handleAnalyzeNews(top, 'L1');
         }
       }
     } catch (err) {

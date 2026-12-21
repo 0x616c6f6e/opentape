@@ -1061,10 +1061,12 @@ export async function handleApiRequest(req, res) {
         : Array.isArray(json?.models)
         ? json.models
         : [];
+      const NON_CHAT_RE =
+        /(^|[-_/])(tts|whisper|embedding|moderation|image|dall-e|audio|realtime|transcribe|diarize|sora|babbage|davinci|ada|curie|healthcare)($|[-_/0-9])/i;
       const models = rawList
         .map((m) => String(m?.id || m?.name || '').replace(/^models\//, '').trim())
-        .filter(Boolean);
-      sendJson(200, { models: Array.from(new Set(models)) });
+        .filter((id) => Boolean(id) && !NON_CHAT_RE.test(id));
+      sendJson(200, { models: Array.from(new Set(models)).sort() });
       return true;
     }
 
@@ -1093,12 +1095,26 @@ export async function handleApiRequest(req, res) {
       if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
       const t0 = Date.now();
-      const upstream = await safePostJson(
-        endpoint,
-        { model, messages, temperature },
-        headers,
-        { proxyCfg: userProxy, timeoutMs: 60000 }
-      );
+      const basePayload = { model, messages };
+      const payloadWithTemp =
+        typeof temperature === 'number' ? { ...basePayload, temperature } : basePayload;
+
+      let upstream = await safePostJson(endpoint, payloadWithTemp, headers, {
+        proxyCfg: userProxy,
+        timeoutMs: 90000,
+      });
+
+      // Auto-retry without temperature if a reasoning/flagship model rejects custom temperature
+      if (
+        upstream.status === 400 &&
+        typeof temperature === 'number' &&
+        /temperature/i.test(upstream.text || '')
+      ) {
+        upstream = await safePostJson(endpoint, basePayload, headers, {
+          proxyCfg: userProxy,
+          timeoutMs: 90000,
+        });
+      }
 
       let parsedResp = {};
       try {

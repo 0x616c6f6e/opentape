@@ -9,16 +9,24 @@ services:
       - "8080:8080"
     environment:
       - PORT=8080
-      # 公网部署强烈建议设置登录账号与密码（设置 AUTH_PASSWORD 即自动开启全站登录保护）
+      # 方式一：账号密码登录（设置 AUTH_PASSWORD 即开启）
       - AUTH_USERNAME=${AUTH_USERNAME:-admin}
       - AUTH_PASSWORD=${AUTH_PASSWORD:-}
       - AUTH_SECRET=${AUTH_SECRET:-}
+      # 方式二：Google OAuth 2.0 登录（可单独开启，也可与账号密码并存）
+      # 回调地址需在 Google Cloud Console 填写：https://你的域名/api/auth/google/callback
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
+      # 允许登录的 Gmail 白名单（逗号分隔，强烈建议只填你自己的邮箱；填 * 表示允许任意 Google 账号）
+      - GOOGLE_ALLOWED_EMAILS=${GOOGLE_ALLOWED_EMAILS:-}
+      # 可选：显式指定外部访问根地址（如 https://tape.example.com）
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
       # 服务端安全托管 API Key（前端不可见，仅登录后服务端代调用）
       - FINNHUB_API_KEY=${FINNHUB_API_KEY:-}
       - AI_BASE_URL=${AI_BASE_URL:-}
       - AI_MODEL=${AI_MODEL:-}
       - AI_API_KEY=${AI_API_KEY:-}
       - TYPESAFE_API_KEY=${TYPESAFE_API_KEY:-}
-      # 可选：HTTP 代理地址（Windows/Mac Docker Desktop 宿主机可用 http://host.docker.internal:7890）
+      # 可选：HTTP 代理地址
       - PROXY_URL=${PROXY_URL:-}
     restart: unless-stopped

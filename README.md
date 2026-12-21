@@ -21,6 +21,9 @@
 | `AUTH_USERNAME` | 登录用户名（默认 `admin`） |
 | `AUTH_PASSWORD` | 登录密码；**设置非空即自动开启全站与 `/api/*` 登录保护**（HttpOnly HMAC-SHA256 会话，含防爆破限流） |
 | `AUTH_SECRET` | 可选，用于签发会话 Cookie 的自定义密钥 |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | 可选，配置后开启 **Google OAuth 2.0 一键登录**（可单独使用或与账号密码并存），回调地址填写 `https://你的域名/api/auth/google/callback` |
+| `GOOGLE_ALLOWED_EMAILS` | 允许登录的 Google 邮箱白名单（逗号分隔，如 `you@gmail.com`；未设置时默认拦截防止公网陌生人登录） |
+| `PUBLIC_BASE_URL` | 可选，显式指定站点公网根地址（如 `https://tape.example.com`），不填则自动从反代请求头识别 |
 | `FINNHUB_API_KEY` | 服务端托管的 Finnhub Key（新闻采集自动使用，不暴露给浏览器） |
 | `AI_API_KEY` / `AI_BASE_URL` / `AI_MODEL` | 服务端托管的 DeepSeek / Gemini / GPT 接口配置（不暴露给浏览器） |
 | `TYPESAFE_API_KEY` | 服务端托管的 Jev (TypeSafe AI) Key（不暴露给浏览器） |

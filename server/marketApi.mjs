@@ -5,12 +5,19 @@ import {
   checkLoginRateLimit,
   clearFailedLogin,
   clearSessionCookie,
+  createOAuthStateCookie,
   getAuthenticatedUser,
   getClientIp,
+  getGoogleConfig,
   getServerKeyStatus,
   isAuthEnabled,
+  isGoogleAuthEnabled,
+  isGoogleEmailAllowed,
+  isPasswordAuthEnabled,
   recordFailedLogin,
+  resolvePublicOrigin,
   setSessionCookie,
+  verifyAndClearOAuthState,
   verifyCredentials,
 } from './auth.mjs';
 
@@ -169,10 +176,9 @@ function fetchThroughHttpProxy(
   });
 }
 
-async function safePostJson(url, payload, headers = {}, timeoutMs = 45000) {
-  const body = JSON.stringify(payload);
+async function safePostBody(url, body, contentType, headers = {}, timeoutMs = 45000) {
   const reqHeaders = {
-    'Content-Type': 'application/json',
+    'Content-Type': contentType,
     Accept: 'application/json',
     ...headers,
   };
@@ -197,6 +203,10 @@ async function safePostJson(url, payload, headers = {}, timeoutMs = 45000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function safePostJson(url, payload, headers = {}, timeoutMs = 45000) {
+  return safePostBody(url, JSON.stringify(payload), 'application/json', headers, timeoutMs);
 }
 
 async function safeFetchText(url, headers = {}, options = {}) {
@@ -756,11 +766,139 @@ export async function handleApiRequest(req, res) {
       const authenticated = Boolean(user);
       sendJson(200, {
         authEnabled,
+        passwordAuthEnabled: isPasswordAuthEnabled(),
+        googleAuthEnabled: isGoogleAuthEnabled(),
         authenticated,
         username: authenticated ? user : null,
         serverKeys: authenticated ? getServerKeyStatus() : null,
       });
       return true;
+    }
+
+    // Google OAuth 2.0 initiation
+    if (parsed.pathname === '/api/auth/google/start' && req.method === 'GET') {
+      if (!isGoogleAuthEnabled()) {
+        res.statusCode = 302;
+        res.setHeader(
+          'Location',
+          `/?auth_error=${encodeURIComponent('服务端尚未配置 Google 登录（GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET）')}`
+        );
+        res.end();
+        return true;
+      }
+
+      const { clientId } = getGoogleConfig();
+      const redirectUri = `${resolvePublicOrigin(req)}/api/auth/google/callback`;
+      const state = createOAuthStateCookie(req, res);
+
+      const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+      authUrl.searchParams.set('client_id', clientId);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('scope', 'openid email profile');
+      authUrl.searchParams.set('state', state);
+      authUrl.searchParams.set('prompt', 'select_account');
+
+      res.statusCode = 302;
+      res.setHeader('Location', authUrl.toString());
+      res.end();
+      return true;
+    }
+
+    // Google OAuth 2.0 callback
+    if (parsed.pathname === '/api/auth/google/callback' && req.method === 'GET') {
+      const redirectWithError = (msg) => {
+        res.statusCode = 302;
+        res.setHeader('Location', `/?auth_error=${encodeURIComponent(msg)}`);
+        res.end();
+      };
+
+      if (!isGoogleAuthEnabled()) {
+        redirectWithError('服务端未开启 Google 登录');
+        return true;
+      }
+
+      const oauthErr = parsed.searchParams.get('error');
+      if (oauthErr) {
+        redirectWithError(`Google 登录已取消或失败 (${oauthErr})`);
+        return true;
+      }
+
+      const code = parsed.searchParams.get('code') || '';
+      const state = parsed.searchParams.get('state') || '';
+      if (!verifyAndClearOAuthState(req, res, state)) {
+        redirectWithError('Google 登录状态校验失败（请重试）');
+        return true;
+      }
+      if (!code) {
+        redirectWithError('缺少 Google 授权码');
+        return true;
+      }
+
+      try {
+        const { clientId, clientSecret } = getGoogleConfig();
+        const redirectUri = `${resolvePublicOrigin(req)}/api/auth/google/callback`;
+
+        const form = new URLSearchParams({
+          code,
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: redirectUri,
+          grant_type: 'authorization_code',
+        });
+
+        const tokenRes = await safePostBody(
+          'https://oauth2.googleapis.com/token',
+          form.toString(),
+          'application/x-www-form-urlencoded',
+          {},
+          15000
+        );
+        const tokenJson = JSON.parse(tokenRes.text || '{}');
+        if (tokenRes.status < 200 || tokenRes.status >= 300 || !tokenJson.access_token) {
+          redirectWithError(
+            `Google Token 交换失败：${tokenJson.error_description || tokenJson.error || tokenRes.status}`
+          );
+          return true;
+        }
+
+        const profileText = await safeFetchText(
+          'https://openidconnect.googleapis.com/v1/userinfo',
+          {
+            Authorization: `Bearer ${tokenJson.access_token}`,
+            Accept: 'application/json',
+          },
+          { retries: 0, timeoutMs: 12000 }
+        );
+        const profile = JSON.parse(profileText || '{}');
+        const email = String(profile.email || '').trim().toLowerCase();
+
+        if (!email || profile.email_verified === false) {
+          redirectWithError('该 Google 账号邮箱未通过验证');
+          return true;
+        }
+
+        if (!isGoogleEmailAllowed(email)) {
+          const hasAllowlist = Boolean(getGoogleConfig().allowedEmailsRaw);
+          redirectWithError(
+            hasAllowlist
+              ? `账号 ${email} 不在服务端允许的白名单（GOOGLE_ALLOWED_EMAILS）中`
+              : '服务端尚未配置允许登录的邮箱白名单（GOOGLE_ALLOWED_EMAILS），已出于安全默认拦截'
+          );
+          return true;
+        }
+
+        setSessionCookie(req, res, email);
+        res.statusCode = 302;
+        res.setHeader('Location', '/');
+        res.end();
+        return true;
+      } catch (err) {
+        redirectWithError(
+          `Google 登录网络异常：${err instanceof Error ? err.message : String(err)}`
+        );
+        return true;
+      }
     }
 
     // Login endpoint

@@ -8,6 +8,8 @@ export interface ServerKeyStatus {
 
 export interface AuthStatus {
   authEnabled: boolean;
+  passwordAuthEnabled: boolean;
+  googleAuthEnabled: boolean;
   authenticated: boolean;
   username: string | null;
   serverKeys: ServerKeyStatus | null;
@@ -19,6 +21,8 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
     // Fallback if running without backend middleware
     return {
       authEnabled: false,
+      passwordAuthEnabled: false,
+      googleAuthEnabled: false,
       authenticated: true,
       username: null,
       serverKeys: null,

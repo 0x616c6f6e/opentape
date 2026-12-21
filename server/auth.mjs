@@ -1,19 +1,57 @@
 import crypto from 'node:crypto';
 
 const COOKIE_NAME = 'opentape_session';
+const OAUTH_STATE_COOKIE = 'opentape_oauth_state';
 const SESSION_TTL_SEC = 7 * 24 * 3600; // 7 days
+const OAUTH_STATE_TTL_SEC = 600; // 10 minutes
 
-// In-memory brute-force protection: max 10 failed attempts per IP per 15 minutes
+// In-memory brute-force protection: max 10 failed password attempts per IP per 15 minutes
 const failedAttempts = new Map();
 const MAX_FAILS = 10;
 const WINDOW_MS = 15 * 60 * 1000;
 
-export function isAuthEnabled() {
+export function isPasswordAuthEnabled() {
   return Boolean((process.env.AUTH_PASSWORD || '').trim());
+}
+
+export function isGoogleAuthEnabled() {
+  return Boolean(
+    (process.env.GOOGLE_CLIENT_ID || '').trim() &&
+      (process.env.GOOGLE_CLIENT_SECRET || '').trim()
+  );
+}
+
+export function isAuthEnabled() {
+  return isPasswordAuthEnabled() || isGoogleAuthEnabled();
 }
 
 export function getAuthUsername() {
   return (process.env.AUTH_USERNAME || 'admin').trim();
+}
+
+export function getGoogleConfig() {
+  return {
+    clientId: (process.env.GOOGLE_CLIENT_ID || '').trim(),
+    clientSecret: (process.env.GOOGLE_CLIENT_SECRET || '').trim(),
+    allowedEmailsRaw: (process.env.GOOGLE_ALLOWED_EMAILS || '').trim(),
+    publicBaseUrl: (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, ''),
+  };
+}
+
+export function isGoogleEmailAllowed(email) {
+  const normalized = String(email || '').trim().toLowerCase();
+  if (!normalized) return false;
+
+  const raw = (process.env.GOOGLE_ALLOWED_EMAILS || '').trim();
+  // Fail-closed: if GOOGLE_ALLOWED_EMAILS is unset, reject by default so private servers aren't exposed
+  if (!raw) return false;
+  if (raw === '*') return true;
+
+  const allowlist = raw
+    .split(/[,;\s]+/)
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return allowlist.includes(normalized);
 }
 
 function getSigningSecret() {
@@ -21,7 +59,12 @@ function getSigningSecret() {
   if (explicit) {
     return crypto.createHash('sha256').update(explicit).digest();
   }
-  const base = `${getAuthUsername()}:${(process.env.AUTH_PASSWORD || '').trim()}:opentape_session_v1`;
+  const base = [
+    getAuthUsername(),
+    (process.env.AUTH_PASSWORD || '').trim(),
+    (process.env.GOOGLE_CLIENT_SECRET || '').trim(),
+    'opentape_session_v1',
+  ].join(':');
   return crypto.createHash('sha256').update(base).digest();
 }
 
@@ -30,7 +73,7 @@ function sha256Buf(str) {
 }
 
 export function verifyCredentials(username, password) {
-  if (!isAuthEnabled()) return true;
+  if (!isPasswordAuthEnabled()) return false;
   const expectedUser = getAuthUsername();
   const expectedPass = (process.env.AUTH_PASSWORD || '').trim();
   const userOk = crypto.timingSafeEqual(sha256Buf(username.trim()), sha256Buf(expectedUser));
@@ -133,12 +176,32 @@ export function getAuthenticatedUser(req) {
   }
 }
 
-function isSecureRequest(req) {
+export function isSecureRequest(req) {
   const proto = req.headers['x-forwarded-proto'];
   if (typeof proto === 'string' && proto.split(',')[0].trim() === 'https') {
     return true;
   }
   return Boolean(req.socket?.encrypted);
+}
+
+export function resolvePublicOrigin(req) {
+  const explicit = getGoogleConfig().publicBaseUrl;
+  if (explicit) return explicit;
+  const proto = isSecureRequest(req) ? 'https' : 'http';
+  const host = req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:8080';
+  const cleanHost = String(host).split(',')[0].trim();
+  return `${proto}://${cleanHost}`;
+}
+
+function appendSetCookie(res, cookieStr) {
+  const prev = res.getHeader('Set-Cookie');
+  if (!prev) {
+    res.setHeader('Set-Cookie', cookieStr);
+  } else if (Array.isArray(prev)) {
+    res.setHeader('Set-Cookie', [...prev, cookieStr]);
+  } else {
+    res.setHeader('Set-Cookie', [String(prev), cookieStr]);
+  }
 }
 
 export function setSessionCookie(req, res, username) {
@@ -150,10 +213,8 @@ export function setSessionCookie(req, res, username) {
     'SameSite=Lax',
     `Max-Age=${SESSION_TTL_SEC}`,
   ];
-  if (isSecureRequest(req)) {
-    parts.push('Secure');
-  }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  if (isSecureRequest(req)) parts.push('Secure');
+  appendSetCookie(res, parts.join('; '));
 }
 
 export function clearSessionCookie(req, res) {
@@ -164,10 +225,41 @@ export function clearSessionCookie(req, res) {
     'SameSite=Lax',
     'Max-Age=0',
   ];
-  if (isSecureRequest(req)) {
-    parts.push('Secure');
-  }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  if (isSecureRequest(req)) parts.push('Secure');
+  appendSetCookie(res, parts.join('; '));
+}
+
+export function createOAuthStateCookie(req, res) {
+  const state = crypto.randomBytes(24).toString('base64url');
+  const parts = [
+    `${OAUTH_STATE_COOKIE}=${encodeURIComponent(state)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${OAUTH_STATE_TTL_SEC}`,
+  ];
+  if (isSecureRequest(req)) parts.push('Secure');
+  appendSetCookie(res, parts.join('; '));
+  return state;
+}
+
+export function verifyAndClearOAuthState(req, res, receivedState) {
+  const cookies = parseCookies(req.headers.cookie);
+  const saved = cookies[OAUTH_STATE_COOKIE] || '';
+  const clearParts = [
+    `${OAUTH_STATE_COOKIE}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isSecureRequest(req)) clearParts.push('Secure');
+  appendSetCookie(res, clearParts.join('; '));
+
+  if (!saved || !receivedState) return false;
+  const a = Buffer.from(saved);
+  const b = Buffer.from(String(receivedState));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 export function getServerKeyStatus() {

@@ -1068,6 +1068,8 @@ export function App() {
       .catch(() =>
         setAuth({
           authEnabled: false,
+          passwordAuthEnabled: false,
+          googleAuthEnabled: false,
           authenticated: true,
           username: null,
           serverKeys: null,
@@ -1080,7 +1082,14 @@ export function App() {
     setAuth((prev) =>
       prev
         ? { ...prev, authenticated: false, username: null, serverKeys: null }
-        : { authEnabled: true, authenticated: false, username: null, serverKeys: null }
+        : {
+            authEnabled: true,
+            passwordAuthEnabled: true,
+            googleAuthEnabled: false,
+            authenticated: false,
+            username: null,
+            serverKeys: null,
+          }
     );
   }, []);
 
@@ -1098,13 +1107,17 @@ export function App() {
   if (auth.authEnabled && !auth.authenticated) {
     return (
       <LoginScreen
+        passwordAuthEnabled={auth.passwordAuthEnabled}
+        googleAuthEnabled={auth.googleAuthEnabled}
         onSuccess={(username, serverKeys) =>
-          setAuth({
+          setAuth((prev) => ({
             authEnabled: true,
+            passwordAuthEnabled: prev?.passwordAuthEnabled ?? true,
+            googleAuthEnabled: prev?.googleAuthEnabled ?? false,
             authenticated: true,
             username,
             serverKeys,
-          })
+          }))
         }
       />
     );

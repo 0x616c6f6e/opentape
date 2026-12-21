@@ -1,25 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { Eye, EyeOff, Lock, ShieldCheck, User } from 'lucide-react';
-import { loginAccount, ServerKeyStatus } from '../services/authService';
+import { AlertTriangle, ShieldCheck } from 'lucide-react';
 
 interface LoginScreenProps {
-  passwordAuthEnabled: boolean;
-  googleAuthEnabled: boolean;
-  onSuccess: (username: string, serverKeys: ServerKeyStatus) => void;
+  googleConfigured: boolean;
+  callbackUrl: string;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
-  passwordAuthEnabled,
-  googleAuthEnabled,
-  onSuccess,
+  googleConfigured,
+  callbackUrl,
 }) => {
-  const [username, setUsername] = useState('admin');
-  const [password, setPassword] = useState('');
-  const [showPwd, setShowPwd] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Read OAuth redirect error (?auth_error=...) and clean URL
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const authErr = params.get('auth_error');
@@ -34,26 +26,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
   }, []);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!password.trim() || submitting) return;
-    setSubmitting(true);
-    setError(null);
-    try {
-      const res = await loginAccount(username, password);
-      onSuccess(res.username, res.serverKeys);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '登录失败，请检查账号和密码');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   return (
     <div className="tv-login-page">
       <div className="tv-login-card">
         <div className="tv-login-brand">
-          <div className="tv-brand-logo" style={{ width: 38, height: 38, fontSize: 16 }}>
+          <div className="tv-brand-logo" style={{ width: 42, height: 42, fontSize: 17 }}>
             OT
           </div>
           <div>
@@ -62,9 +39,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           </div>
         </div>
 
-        {googleAuthEnabled && (
+        <div className="tv-login-desc">
+          本终端强制通过 Google 账号认证访问。你的 API Key、代理配置、新闻监控目标与看盘偏好均按你的 Google 账号独立使用 AES-256-GCM 加密存储，彼此完全隔离且跨设备自动同步。
+        </div>
+
+        {googleConfigured ? (
           <a href="/api/auth/google/start" className="tv-google-btn">
-            <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 48 48" aria-hidden="true">
               <path
                 fill="#EA4335"
                 d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
@@ -84,75 +65,34 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </svg>
             <span>使用 Google 账号登录</span>
           </a>
-        )}
-
-        {googleAuthEnabled && passwordAuthEnabled && (
-          <div className="tv-login-divider">
-            <span>或使用账号密码</span>
+        ) : (
+          <div className="tv-login-setup-warn">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, color: 'var(--warn)' }}>
+              <AlertTriangle size={15} />
+              <span>服务端尚未配置 Google OAuth</span>
+            </div>
+            <div style={{ fontSize: 12, lineHeight: 1.55, color: 'var(--text-secondary)' }}>
+              请在 1Panel / Docker 环境变量中设置以下参数后重启容器：
+              <br />• <code>GOOGLE_CLIENT_ID</code>
+              <br />• <code>GOOGLE_CLIENT_SECRET</code>
+              <br />• <code>AUTH_SECRET</code>（用于加密每账号密钥库）
+              <br />• 可选 <code>GOOGLE_ALLOWED_EMAILS</code>（限制允许登录的 Gmail）
+              <br />Google 回调 URI 请填写：
+              <br />
+              <code style={{ wordBreak: 'break-all' }}>{callbackUrl}</code>
+            </div>
           </div>
         )}
 
-        {passwordAuthEnabled && (
-          <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div className="tv-login-fields">
-              <label className="tv-login-field">
-                <span>用户名</span>
-                <div className="tv-login-input-wrap">
-                  <User size={15} className="tv-login-icon" />
-                  <input
-                    className="tv-login-input"
-                    type="text"
-                    autoComplete="username"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    placeholder="admin"
-                    required
-                  />
-                </div>
-              </label>
-
-              <label className="tv-login-field">
-                <span>访问密码</span>
-                <div className="tv-login-input-wrap">
-                  <Lock size={15} className="tv-login-icon" />
-                  <input
-                    className="tv-login-input"
-                    type={showPwd ? 'text' : 'password'}
-                    autoComplete="current-password"
-                    autoFocus={!googleAuthEnabled}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="请输入服务端配置的访问密码"
-                    required
-                  />
-                  <button
-                    type="button"
-                    className="tv-login-eye"
-                    onClick={() => setShowPwd((v) => !v)}
-                    tabIndex={-1}
-                    title={showPwd ? '隐藏密码' : '显示密码'}
-                  >
-                    {showPwd ? <EyeOff size={15} /> : <Eye size={15} />}
-                  </button>
-                </div>
-              </label>
-            </div>
-
-            <button
-              type="submit"
-              className="tv-btn tv-btn-primary tv-login-submit"
-              disabled={submitting || !password.trim()}
-            >
-              {submitting ? '正在验证...' : '登录看盘终端'}
-            </button>
-          </form>
+        {error && (
+          <div className="tv-probe-box error" style={{ marginTop: 0 }}>
+            {error}
+          </div>
         )}
-
-        {error && <div className="tv-probe-box error" style={{ marginTop: 0 }}>{error}</div>}
 
         <div className="tv-login-foot">
           <ShieldCheck size={14} style={{ color: 'var(--up)' }} />
-          <span>HttpOnly 签名会话保护 · API Key 服务端安全托管</span>
+          <span>强制 Google 认证 · 按账号 AES-256 加密隔离</span>
         </div>
       </div>
     </div>

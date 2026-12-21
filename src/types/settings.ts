@@ -59,25 +59,23 @@ export interface AppSettings {
   crosshairMagnet: boolean;
   usProvider: USProvider;
   usRefreshSeconds: number; // 0 = manual only
-  finnhubKey: string;
+  finnhubKey: string; // Never persisted in localStorage; encrypted per Google account on server
   proxyEnabled: boolean;
-  proxyUrl: string;
+  proxyUrl: string; // Never persisted in localStorage; encrypted per Google account on server
   // AI Analysis config (System 2: DeepSeek / Gemini / GPT)
   aiProvider: AIProviderPreset;
   aiBaseUrl: string;
-  aiApiKey: string;
+  aiApiKey: string; // Never persisted in localStorage; encrypted per Google account on server
   aiModel: string;
   aiAutoAnalyzeNews: boolean;
   aiHighImpactThreshold: number; // 1-10
   // Jev config (System 1: TypeSafe AI ultra-fast typed screening)
-  jevApiKey: string;
+  jevApiKey: string; // Never persisted in localStorage; encrypted per Google account on server
   jevEndpoint: string;
   jevModel: string;
   jevAutoScreenNews: boolean;
   jevHighImpactOnlyAlert: boolean;
 }
-
-const ENV_FINNHUB_KEY = (import.meta.env.VITE_FINNHUB_API_KEY ?? '').trim();
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
@@ -87,9 +85,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   crosshairMagnet: false,
   usProvider: 'sina',
   usRefreshSeconds: 10,
-  finnhubKey: ENV_FINNHUB_KEY,
+  finnhubKey: '',
   proxyEnabled: false,
-  proxyUrl: 'http://127.0.0.1:7890',
+  proxyUrl: '',
   aiProvider: 'deepseek',
   aiBaseUrl: AI_PROVIDER_PRESETS.deepseek.defaultBaseUrl,
   aiApiKey: '',
@@ -103,48 +101,38 @@ export const DEFAULT_SETTINGS: AppSettings = {
   jevHighImpactOnlyAlert: false,
 };
 
-const STORAGE_KEY = 'chartpulse_settings_v1';
-const LEGACY_FINNHUB_KEY = 'chartpulse_finnhub_key';
+const THEME_CACHE_KEY = 'opentape_ui_theme_v2';
+const LEGACY_KEYS = ['chartpulse_settings_v1', 'chartpulse_finnhub_key'];
 
-export function loadSettings(): AppSettings {
+export function loadLocalThemeHint(): Pick<AppSettings, 'theme' | 'colorScheme'> {
+  // Clean up any legacy plaintext localStorage keys for security
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    for (const k of LEGACY_KEYS) window.localStorage.removeItem(k);
+    const raw = window.localStorage.getItem(THEME_CACHE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      const merged: AppSettings = { ...DEFAULT_SETTINGS, ...parsed };
-      if (!merged.finnhubKey && ENV_FINNHUB_KEY) {
-        merged.finnhubKey = ENV_FINNHUB_KEY;
-      }
-      return merged;
-    }
-    const legacyKey = window.localStorage.getItem(LEGACY_FINNHUB_KEY);
-    if (legacyKey) {
-      return { ...DEFAULT_SETTINGS, finnhubKey: legacyKey };
+      return {
+        theme: parsed.theme === 'light' ? 'light' : 'dark',
+        colorScheme: parsed.colorScheme === 'red-up' ? 'red-up' : 'green-up',
+      };
     }
   } catch {
-    // ignore storage errors
+    // ignore
   }
-  return { ...DEFAULT_SETTINGS };
+  return { theme: 'dark', colorScheme: 'green-up' };
 }
 
-export function saveSettings(settings: AppSettings): void {
+export function saveLocalThemeHint(theme: ThemeMode, colorScheme: ColorScheme): void {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    window.localStorage.setItem(THEME_CACHE_KEY, JSON.stringify({ theme, colorScheme }));
   } catch {
-    // ignore storage errors
+    // ignore
   }
 }
 
-export async function syncProxyToServer(enabled: boolean, url: string): Promise<void> {
-  try {
-    await fetch('/api/settings/proxy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled, url }),
-    });
-  } catch {
-    // ignore when running static preview without dev middleware
-  }
+export function extractNonSecretPreferences(settings: AppSettings): Partial<AppSettings> {
+  const { finnhubKey: _a, aiApiKey: _b, jevApiKey: _c, proxyUrl: _d, ...prefs } = settings;
+  return prefs;
 }
 
 export interface ProxyProbeItem {
@@ -165,6 +153,7 @@ export async function testProxyConnectivity(
 ): Promise<ProxyTestResult> {
   const res = await fetch('/api/proxy/test', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ enabled, url }),
   });

@@ -5,28 +5,22 @@ const OAUTH_STATE_COOKIE = 'opentape_oauth_state';
 const SESSION_TTL_SEC = 7 * 24 * 3600; // 7 days
 const OAUTH_STATE_TTL_SEC = 600; // 10 minutes
 
-// In-memory brute-force protection: max 10 failed password attempts per IP per 15 minutes
-const failedAttempts = new Map();
-const MAX_FAILS = 10;
-const WINDOW_MS = 15 * 60 * 1000;
-
-export function isPasswordAuthEnabled() {
-  return Boolean((process.env.AUTH_PASSWORD || '').trim());
+export function isDevAuthBypassed() {
+  return process.env.DEV_BYPASS_AUTH === 'true';
 }
 
-export function isGoogleAuthEnabled() {
+export function isGoogleConfigured() {
   return Boolean(
     (process.env.GOOGLE_CLIENT_ID || '').trim() &&
       (process.env.GOOGLE_CLIENT_SECRET || '').trim()
   );
 }
 
-export function isAuthEnabled() {
-  return isPasswordAuthEnabled() || isGoogleAuthEnabled();
-}
-
-export function getAuthUsername() {
-  return (process.env.AUTH_USERNAME || 'admin').trim();
+/**
+ * Google account login is strictly enforced unless DEV_BYPASS_AUTH=true is explicitly set.
+ */
+export function isAuthEnforced() {
+  return !isDevAuthBypassed();
 }
 
 export function getGoogleConfig() {
@@ -38,14 +32,16 @@ export function getGoogleConfig() {
   };
 }
 
+/**
+ * If GOOGLE_ALLOWED_EMAILS is configured (comma-separated), restrict to those verified Gmail accounts.
+ * Otherwise (or if '*'), allow any verified Google account — each account gets its own isolated encrypted vault.
+ */
 export function isGoogleEmailAllowed(email) {
   const normalized = String(email || '').trim().toLowerCase();
   if (!normalized) return false;
 
   const raw = (process.env.GOOGLE_ALLOWED_EMAILS || '').trim();
-  // Fail-closed: if GOOGLE_ALLOWED_EMAILS is unset, reject by default so private servers aren't exposed
-  if (!raw) return false;
-  if (raw === '*') return true;
+  if (!raw || raw === '*') return true;
 
   const allowlist = raw
     .split(/[,;\s]+/)
@@ -60,62 +56,11 @@ function getSigningSecret() {
     return crypto.createHash('sha256').update(explicit).digest();
   }
   const base = [
-    getAuthUsername(),
-    (process.env.AUTH_PASSWORD || '').trim(),
+    (process.env.GOOGLE_CLIENT_ID || '').trim(),
     (process.env.GOOGLE_CLIENT_SECRET || '').trim(),
-    'opentape_session_v1',
+    'opentape_google_session_v2',
   ].join(':');
   return crypto.createHash('sha256').update(base).digest();
-}
-
-function sha256Buf(str) {
-  return crypto.createHash('sha256').update(String(str)).digest();
-}
-
-export function verifyCredentials(username, password) {
-  if (!isPasswordAuthEnabled()) return false;
-  const expectedUser = getAuthUsername();
-  const expectedPass = (process.env.AUTH_PASSWORD || '').trim();
-  const userOk = crypto.timingSafeEqual(sha256Buf(username.trim()), sha256Buf(expectedUser));
-  const passOk = crypto.timingSafeEqual(sha256Buf(password), sha256Buf(expectedPass));
-  return userOk && passOk;
-}
-
-export function getClientIp(req) {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    return xff.split(',')[0].trim();
-  }
-  return req.socket?.remoteAddress || 'unknown';
-}
-
-export function checkLoginRateLimit(ip) {
-  const now = Date.now();
-  const rec = failedAttempts.get(ip);
-  if (!rec) return { blocked: false };
-  if (now > rec.resetAt) {
-    failedAttempts.delete(ip);
-    return { blocked: false };
-  }
-  if (rec.count >= MAX_FAILS) {
-    const retryMinutes = Math.max(1, Math.ceil((rec.resetAt - now) / 60000));
-    return { blocked: true, retryMinutes };
-  }
-  return { blocked: false };
-}
-
-export function recordFailedLogin(ip) {
-  const now = Date.now();
-  const rec = failedAttempts.get(ip);
-  if (!rec || now > rec.resetAt) {
-    failedAttempts.set(ip, { count: 1, resetAt: now + WINDOW_MS });
-  } else {
-    rec.count += 1;
-  }
-}
-
-export function clearFailedLogin(ip) {
-  failedAttempts.delete(ip);
 }
 
 function signPayload(payloadB64) {
@@ -125,9 +70,12 @@ function signPayload(payloadB64) {
     .digest('base64url');
 }
 
-export function createSessionToken(username) {
+export function createSessionToken(profile) {
   const payload = {
-    u: username,
+    sub: String(profile.sub),
+    email: String(profile.email),
+    name: String(profile.name || profile.email),
+    picture: String(profile.picture || ''),
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC,
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -149,9 +97,15 @@ function parseCookies(cookieHeader) {
 }
 
 export function getAuthenticatedUser(req) {
-  if (!isAuthEnabled()) {
-    return getAuthUsername();
+  if (isDevAuthBypassed()) {
+    return {
+      sub: 'dev-local-user',
+      email: 'dev@localhost',
+      name: 'Local Dev',
+      picture: '',
+    };
   }
+
   const cookies = parseCookies(req.headers.cookie);
   const token = cookies[COOKIE_NAME];
   if (!token || !token.includes('.')) return null;
@@ -168,9 +122,14 @@ export function getAuthenticatedUser(req) {
 
   try {
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
-    if (!payload?.u || typeof payload.exp !== 'number') return null;
+    if (!payload?.sub || !payload?.email || typeof payload.exp !== 'number') return null;
     if (payload.exp < Math.floor(Date.now() / 1000)) return null;
-    return String(payload.u);
+    return {
+      sub: String(payload.sub),
+      email: String(payload.email),
+      name: String(payload.name || payload.email),
+      picture: String(payload.picture || ''),
+    };
   } catch {
     return null;
   }
@@ -204,8 +163,8 @@ function appendSetCookie(res, cookieStr) {
   }
 }
 
-export function setSessionCookie(req, res, username) {
-  const token = createSessionToken(username);
+export function setSessionCookie(req, res, profile) {
+  const token = createSessionToken(profile);
   const parts = [
     `${COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
@@ -260,14 +219,4 @@ export function verifyAndClearOAuthState(req, res, receivedState) {
   const a = Buffer.from(saved);
   const b = Buffer.from(String(receivedState));
   return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
-
-export function getServerKeyStatus() {
-  return {
-    finnhub: Boolean((process.env.FINNHUB_API_KEY || '').trim()),
-    ai: Boolean((process.env.AI_API_KEY || '').trim()),
-    jev: Boolean((process.env.TYPESAFE_API_KEY || '').trim()),
-    aiBaseUrl: (process.env.AI_BASE_URL || '').trim() || undefined,
-    aiModel: (process.env.AI_MODEL || '').trim() || undefined,
-  };
 }

@@ -7,26 +7,22 @@ services:
     container_name: opentape
     ports:
       - "8080:8080"
+    volumes:
+      # 持久化每个 Google 账号的 AES-256-GCM 加密密钥库与偏好设置
+      - ./data:/app/data
     environment:
       - PORT=8080
-      # 方式一：账号密码登录（设置 AUTH_PASSWORD 即开启）
-      - AUTH_USERNAME=${AUTH_USERNAME:-admin}
-      - AUTH_PASSWORD=${AUTH_PASSWORD:-}
-      - AUTH_SECRET=${AUTH_SECRET:-}
-      # 方式二：Google OAuth 2.0 登录（可单独开启，也可与账号密码并存）
-      # 回调地址需在 Google Cloud Console 填写：https://你的域名/api/auth/google/callback
-      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
-      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
-      # 允许登录的 Gmail 白名单（逗号分隔，强烈建议只填你自己的邮箱；填 * 表示允许任意 Google 账号）
+      - DATA_DIR=/app/data
+      # 强制 Google OAuth 2.0 登录（必填）
+      # Google Cloud Console 回调 URI 填写：https://你的域名/api/auth/google/callback
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
+      # 强烈建议设置长随机字符串，用于签发会话 Cookie 与 AES-256-GCM 加密每个账号的敏感数据
+      - AUTH_SECRET=${AUTH_SECRET}
+      # 可选：限制允许登录的 Gmail 白名单（逗号分隔）；留空或填 * 则允许任意 Google 账号且各账号数据完全隔离
       - GOOGLE_ALLOWED_EMAILS=${GOOGLE_ALLOWED_EMAILS:-}
-      # 可选：显式指定外部访问根地址（如 https://tape.example.com）
+      # 可选：显式指定外部公网根地址（如 https://tape.example.com）
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
-      # 服务端安全托管 API Key（前端不可见，仅登录后服务端代调用）
-      - FINNHUB_API_KEY=${FINNHUB_API_KEY:-}
-      - AI_BASE_URL=${AI_BASE_URL:-}
-      - AI_MODEL=${AI_MODEL:-}
-      - AI_API_KEY=${AI_API_KEY:-}
-      - TYPESAFE_API_KEY=${TYPESAFE_API_KEY:-}
-      # 可选：HTTP 代理地址
+      # 可选：仅用于登录阶段服务端访问 Google OAuth 服务器的宿主机代理
       - PROXY_URL=${PROXY_URL:-}
     restart: unless-stopped

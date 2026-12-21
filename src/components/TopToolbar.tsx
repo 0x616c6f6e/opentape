@@ -28,6 +28,7 @@ import {
   Timeframe,
   TIMEFRAMES,
 } from '../types/market';
+import { GoogleUser } from '../services/authService';
 
 interface TopToolbarProps {
   market: MarketType;
@@ -41,8 +42,7 @@ interface TopToolbarProps {
   proxyEnabled: boolean;
   newsMonitoring: boolean;
   unreadNewsCount: number;
-  authEnabled: boolean;
-  authUsername: string | null;
+  user: GoogleUser | null;
   theme: ThemeMode;
   showWatchlist: boolean;
   onOpenSymbolSearch: () => void;
@@ -88,8 +88,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   proxyEnabled,
   newsMonitoring,
   unreadNewsCount,
-  authEnabled,
-  authUsername,
+  user,
   theme,
   showWatchlist,
   onOpenSymbolSearch,
@@ -362,14 +361,29 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <PanelRight size={15} />
         </button>
 
-        {authEnabled && (
-          <button
-            className="tv-btn tv-btn-icon"
-            onClick={onLogout}
-            title={`退出登录 (${authUsername ?? 'admin'})`}
-          >
-            <LogOut size={15} />
-          </button>
+        {user && (
+          <div className="tv-user-chip" title={`${user.name} (${user.email})`}>
+            {user.picture ? (
+              <img
+                src={user.picture}
+                alt={user.name}
+                className="tv-user-avatar"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <span className="tv-user-avatar-fallback">
+                {(user.email[0] || 'G').toUpperCase()}
+              </span>
+            )}
+            <button
+              className="tv-btn tv-btn-icon"
+              style={{ width: 26, height: 26 }}
+              onClick={onLogout}
+              title={`退出登录 (${user.email})`}
+            >
+              <LogOut size={14} />
+            </button>
+          </div>
         )}
       </div>
     </header>

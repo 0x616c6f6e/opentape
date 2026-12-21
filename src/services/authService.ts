@@ -1,51 +1,55 @@
-export interface ServerKeyStatus {
-  finnhub: boolean;
-  ai: boolean;
-  jev: boolean;
-  aiBaseUrl?: string;
-  aiModel?: string;
+import { AppSettings } from '../types/settings';
+import { NewsMonitorConfig } from './newsMonitorService';
+
+export interface GoogleUser {
+  email: string;
+  name: string;
+  picture: string;
+}
+
+export interface SecretFieldStatus {
+  configured: boolean;
+  masked: string;
+}
+
+export type SecretFieldName = 'finnhubKey' | 'aiApiKey' | 'jevApiKey' | 'proxyUrl';
+
+export interface UserVaultSecretStatus {
+  finnhubKey: SecretFieldStatus;
+  aiApiKey: SecretFieldStatus;
+  jevApiKey: SecretFieldStatus;
+  proxyUrl: SecretFieldStatus;
+}
+
+export interface PublicUserVault {
+  email: string;
+  updatedAt: number;
+  preferences: Partial<AppSettings>;
+  newsConfig: NewsMonitorConfig | null;
+  secretStatus: UserVaultSecretStatus;
 }
 
 export interface AuthStatus {
-  authEnabled: boolean;
-  passwordAuthEnabled: boolean;
-  googleAuthEnabled: boolean;
+  authEnforced: boolean;
+  googleConfigured: boolean;
   authenticated: boolean;
-  username: string | null;
-  serverKeys: ServerKeyStatus | null;
+  user: GoogleUser | null;
+  callbackUrl: string;
 }
+
+export const EMPTY_SECRET_STATUS: UserVaultSecretStatus = {
+  finnhubKey: { configured: false, masked: '' },
+  aiApiKey: { configured: false, masked: '' },
+  jevApiKey: { configured: false, masked: '' },
+  proxyUrl: { configured: false, masked: '' },
+};
 
 export async function fetchAuthStatus(): Promise<AuthStatus> {
   const res = await fetch('/api/auth/status', { credentials: 'same-origin' });
   if (!res.ok) {
-    // Fallback if running without backend middleware
-    return {
-      authEnabled: false,
-      passwordAuthEnabled: false,
-      googleAuthEnabled: false,
-      authenticated: true,
-      username: null,
-      serverKeys: null,
-    };
+    throw new Error(`认证状态检查失败 (HTTP ${res.status})`);
   }
   return res.json();
-}
-
-export async function loginAccount(
-  username: string,
-  password: string
-): Promise<{ ok: true; username: string; serverKeys: ServerKeyStatus }> {
-  const res = await fetch('/api/auth/login', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error((data as { error?: string })?.error ?? `登录失败 (HTTP ${res.status})`);
-  }
-  return data;
 }
 
 export async function logoutAccount(): Promise<void> {
@@ -53,4 +57,42 @@ export async function logoutAccount(): Promise<void> {
     method: 'POST',
     credentials: 'same-origin',
   });
+}
+
+export async function fetchUserVault(): Promise<PublicUserVault> {
+  const res = await fetch('/api/user/vault', { credentials: 'same-origin' });
+  if (!res.ok) {
+    throw new Error(`加载账号配置失败 (HTTP ${res.status})`);
+  }
+  return res.json();
+}
+
+export async function saveUserVault(patch: {
+  preferences?: Partial<AppSettings>;
+  secrets?: Partial<Record<SecretFieldName, string>>;
+  newsConfig?: NewsMonitorConfig;
+}): Promise<PublicUserVault> {
+  const res = await fetch('/api/user/vault', {
+    method: 'PUT',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `保存账号配置失败 (HTTP ${res.status})`);
+  }
+  return data as PublicUserVault;
+}
+
+export async function deleteUserSecret(field: SecretFieldName): Promise<PublicUserVault> {
+  const res = await fetch(`/api/user/secret?field=${encodeURIComponent(field)}`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `清除密钥失败 (HTTP ${res.status})`);
+  }
+  return data as PublicUserVault;
 }

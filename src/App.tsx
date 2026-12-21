@@ -19,9 +19,9 @@ import {
 import {
   AppSettings,
   DEFAULT_SETTINGS,
-  loadSettings,
-  saveSettings,
-  syncProxyToServer,
+  extractNonSecretPreferences,
+  loadLocalThemeHint,
+  saveLocalThemeHint,
 } from './types/settings';
 import {
   fetchBinanceKlines,
@@ -47,9 +47,15 @@ import { AIDeskModal } from './components/AIDeskModal';
 import { LoginScreen } from './components/LoginScreen';
 import {
   AuthStatus,
+  deleteUserSecret,
+  EMPTY_SECRET_STATUS,
   fetchAuthStatus,
+  fetchUserVault,
+  GoogleUser,
   logoutAccount,
-  ServerKeyStatus,
+  saveUserVault,
+  SecretFieldName,
+  UserVaultSecretStatus,
 } from './services/authService';
 import {
   AINewsInsight,
@@ -63,35 +69,34 @@ import {
 } from './services/jevService';
 import {
   collectNewsFromServer,
-  loadNewsConfig,
+  DEFAULT_NEWS_CONFIG,
   NewsArticle,
   NewsMonitorConfig,
   NewsTarget,
   playNewsAlertSound,
-  saveNewsConfig,
   sendDesktopNewsNotification,
 } from './services/newsMonitorService';
 
 interface TradingTerminalProps {
-  authEnabled: boolean;
-  authUsername: string | null;
-  serverKeys: ServerKeyStatus | null;
+  user: GoogleUser;
   onLogout: () => void;
 }
 
-function TradingTerminal({
-  authEnabled,
-  authUsername,
-  serverKeys,
-  onLogout,
-}: TradingTerminalProps) {
+function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
   const [activeItem, setActiveItem] = useState<{ symbol: string; market: MarketType }>({
     symbol: 'NVDA',
     market: 'us',
   });
   const { symbol, market } = activeItem;
 
-  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [settings, setSettings] = useState<AppSettings>(() => ({
+    ...DEFAULT_SETTINGS,
+    ...loadLocalThemeHint(),
+  }));
+  const [secretStatus, setSecretStatus] = useState<UserVaultSecretStatus>(EMPTY_SECRET_STATUS);
+  const [vaultReady, setVaultReady] = useState<boolean>(false);
+  const [vaultVersion, setVaultVersion] = useState<number>(0);
+
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
   const [aiDeskOpen, setAiDeskOpen] = useState<boolean>(false);
@@ -101,7 +106,6 @@ function TradingTerminal({
   const [jevScreeningNews, setJevScreeningNews] = useState<boolean>(false);
   const [jevRegimes, setJevRegimes] = useState<Record<string, JevRegimeSignal>>({});
   const [jevScanningWatchlist, setJevScanningWatchlist] = useState<boolean>(false);
-  const [proxySynced, setProxySynced] = useState<boolean>(false);
 
   const [customSymbols, setCustomSymbols] = useState<SymbolInfo[]>([]);
   const [timeframe, setTimeframe] = useState<Timeframe>('15m');
@@ -110,8 +114,8 @@ function TradingTerminal({
   const [rightTab, setRightTab] = useState<'watchlist' | 'news'>('watchlist');
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
 
-  // Proactive target news monitoring state
-  const [newsConfig, setNewsConfig] = useState<NewsMonitorConfig>(() => loadNewsConfig());
+  // Proactive target news monitoring state (synced per Google account)
+  const [newsConfig, setNewsConfig] = useState<NewsMonitorConfig>(() => ({ ...DEFAULT_NEWS_CONFIG }));
   const [newsArticles, setNewsArticles] = useState<NewsArticle[]>([]);
   const [newsSources, setNewsSources] = useState<string[]>([]);
   const [newsLastFetchedAt, setNewsLastFetchedAt] = useState<number | null>(null);
@@ -157,23 +161,40 @@ function TradingTerminal({
   });
   activeContextRef.current = { symbol, market, timeframe };
 
-  // Sync theme & red/green color scheme attributes on <html>
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', settings.theme);
-    document.documentElement.setAttribute('data-color-scheme', settings.colorScheme);
-    saveSettings(settings);
-  }, [settings]);
-
-  // Sync HTTP proxy settings to Vite backend middleware
+  // Load THIS Google account's encrypted vault (preferences + newsConfig + masked secret status)
   useEffect(() => {
     let active = true;
-    syncProxyToServer(settings.proxyEnabled, settings.proxyUrl).finally(() => {
-      if (active) setProxySynced(true);
-    });
+    fetchUserVault()
+      .then((vault) => {
+        if (!active) return;
+        setSettings({
+          ...DEFAULT_SETTINGS,
+          ...(vault.preferences || {}),
+          finnhubKey: '',
+          aiApiKey: '',
+          jevApiKey: '',
+          proxyUrl: '',
+        });
+        setSecretStatus(vault.secretStatus);
+        if (vault.newsConfig) {
+          setNewsConfig({ ...DEFAULT_NEWS_CONFIG, ...vault.newsConfig });
+        }
+        setVaultReady(true);
+      })
+      .catch(() => {
+        if (active) setVaultReady(true);
+      });
     return () => {
       active = false;
     };
-  }, [settings.proxyEnabled, settings.proxyUrl]);
+  }, [user.email]);
+
+  // Apply theme & red/green color scheme attributes on <html>
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', settings.theme);
+    document.documentElement.setAttribute('data-color-scheme', settings.colorScheme);
+    saveLocalThemeHint(settings.theme, settings.colorScheme);
+  }, [settings.theme, settings.colorScheme]);
 
   // Global shortcuts: Ctrl+K (search), Ctrl+, (settings)
   useEffect(() => {
@@ -191,17 +212,36 @@ function TradingTerminal({
   }, []);
 
   const handleUpdateSettings = useCallback((patch: Partial<AppSettings>) => {
-    setSettings((prev) => ({ ...prev, ...patch }));
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveUserVault({ preferences: extractNonSecretPreferences(next) })
+        .then((v) => setSecretStatus(v.secretStatus))
+        .catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const handleSaveSecret = useCallback(async (field: SecretFieldName, value: string) => {
+    const updated = await saveUserVault({ secrets: { [field]: value } });
+    setSecretStatus(updated.secretStatus);
+    setVaultVersion((v) => v + 1);
+  }, []);
+
+  const handleDeleteSecret = useCallback(async (field: SecretFieldName) => {
+    const updated = await deleteUserSecret(field);
+    setSecretStatus(updated.secretStatus);
+    setVaultVersion((v) => v + 1);
   }, []);
 
   const handleResetSettings = useCallback(() => {
     setSettings({ ...DEFAULT_SETTINGS });
+    saveUserVault({ preferences: extractNonSecretPreferences(DEFAULT_SETTINGS) }).catch(() => {});
   }, []);
 
   const handleUpdateNewsConfig = useCallback((patch: Partial<NewsMonitorConfig>) => {
     setNewsConfig((prev) => {
       const next = { ...prev, ...patch };
-      saveNewsConfig(next);
+      saveUserVault({ newsConfig: next }).catch(() => {});
       return next;
     });
   }, []);
@@ -223,13 +263,13 @@ function TradingTerminal({
   }, []);
 
   const aiConfigured = Boolean(
-    (settings.aiBaseUrl.trim() || serverKeys?.aiBaseUrl) &&
-      (settings.aiModel.trim() || serverKeys?.aiModel) &&
-      (settings.aiApiKey.trim() || serverKeys?.ai || settings.aiProvider === 'custom')
+    settings.aiBaseUrl.trim() &&
+      settings.aiModel.trim() &&
+      (secretStatus.aiApiKey.configured || settings.aiProvider === 'custom')
   );
 
   const jevConfigured = Boolean(
-    (settings.jevApiKey.trim() || serverKeys?.jev) && settings.jevEndpoint.trim()
+    secretStatus.jevApiKey.configured && settings.jevEndpoint.trim()
   );
 
   const handleJevScreenBatch = useCallback(
@@ -428,13 +468,13 @@ function TradingTerminal({
 
   // Proactive background news collection loop
   useEffect(() => {
-    if (!proxySynced) return;
+    if (!vaultReady) return;
     runNewsCollection();
 
     if (!newsConfig.enabled || newsConfig.intervalSeconds <= 0) return;
     const timer = window.setInterval(runNewsCollection, newsConfig.intervalSeconds * 1000);
     return () => window.clearInterval(timer);
-  }, [proxySynced, newsConfig.enabled, newsConfig.intervalSeconds, runNewsCollection]);
+  }, [vaultReady, vaultVersion, newsConfig.enabled, newsConfig.intervalSeconds, runNewsCollection]);
 
   const unreadNewsCount = useMemo(
     () => newsArticles.filter((a) => a.isNew).length,
@@ -452,7 +492,7 @@ function TradingTerminal({
 
   // Load real K-lines + real-time updates for whichever symbol (US or Crypto) is active
   useEffect(() => {
-    if (!proxySynced) return;
+    if (!vaultReady) return;
     let cancelled = false;
     let unsubscribe: (() => void) | null = null;
 
@@ -608,15 +648,14 @@ function TradingTerminal({
       unsubscribe?.();
     };
   }, [
-    proxySynced,
+    vaultReady,
+    vaultVersion,
     market,
     symbol,
     timeframe,
     settings.usProvider,
     settings.usRefreshSeconds,
-    settings.finnhubKey,
     settings.proxyEnabled,
-    settings.proxyUrl,
     reloadNonce,
   ]);
 
@@ -636,7 +675,7 @@ function TradingTerminal({
 
   // Unified Watchlist live quotes: US Stocks
   useEffect(() => {
-    if (!proxySynced) return;
+    if (!vaultReady) return;
     let cancelled = false;
 
     const pullUSWatchlist = async () => {
@@ -659,7 +698,7 @@ function TradingTerminal({
       cancelled = true;
       if (timer !== null) window.clearInterval(timer);
     };
-  }, [proxySynced, allUsSymbols, settings.usRefreshSeconds, settings.proxyEnabled, settings.proxyUrl, reloadNonce]);
+  }, [vaultReady, vaultVersion, allUsSymbols, settings.usRefreshSeconds, settings.proxyEnabled, reloadNonce]);
 
   // Single shared Finnhub WebSocket for all US stocks (chart + watchlist)
   useEffect(() => {
@@ -756,7 +795,7 @@ function TradingTerminal({
 
   // Unified Watchlist live quotes: Crypto
   useEffect(() => {
-    if (!proxySynced) return;
+    if (!vaultReady) return;
     let cancelled = false;
     let cleanupWs: (() => void) | null = null;
     const symList = allCryptoSymbols.map((s) => s.symbol);
@@ -793,7 +832,7 @@ function TradingTerminal({
       cancelled = true;
       cleanupWs?.();
     };
-  }, [proxySynced, allCryptoSymbols, settings.proxyEnabled, settings.proxyUrl, reloadNonce]);
+  }, [vaultReady, vaultVersion, allCryptoSymbols, settings.proxyEnabled, reloadNonce]);
 
   const handleSelectSymbol = useCallback((nextSym: string, targetMarket: MarketType) => {
     const normalized = nextSym.toUpperCase();
@@ -858,8 +897,7 @@ function TradingTerminal({
         proxyEnabled={settings.proxyEnabled}
         newsMonitoring={newsConfig.enabled && newsConfig.intervalSeconds > 0}
         unreadNewsCount={unreadNewsCount}
-        authEnabled={authEnabled}
-        authUsername={authUsername}
+        user={user}
         theme={settings.theme}
         showWatchlist={showWatchlist}
         onOpenSymbolSearch={() => setSearchOpen(true)}
@@ -1029,9 +1067,12 @@ function TradingTerminal({
       <SettingsModal
         open={settingsOpen}
         initialTab={settingsTab}
+        user={user}
         settings={settings}
-        serverKeys={serverKeys}
+        secretStatus={secretStatus}
         onUpdate={handleUpdateSettings}
+        onSaveSecret={handleSaveSecret}
+        onDeleteSecret={handleDeleteSecret}
         onReset={handleResetSettings}
         onClose={() => setSettingsOpen(false)}
       />
@@ -1045,7 +1086,7 @@ function TradingTerminal({
         ticker={tickers[symbol]}
         newsArticles={newsArticles}
         settings={settings}
-        serverKeys={serverKeys}
+        secretStatus={secretStatus}
         onClose={() => setAiDeskOpen(false)}
         onOpenAISettings={() => {
           setAiDeskOpen(false);
@@ -1058,22 +1099,16 @@ function TradingTerminal({
 
 export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [authLoadErr, setAuthLoadErr] = useState<string | null>(null);
 
   useEffect(() => {
-    const initial = loadSettings();
-    document.documentElement.setAttribute('data-theme', initial.theme);
-    document.documentElement.setAttribute('data-color-scheme', initial.colorScheme);
+    const hint = loadLocalThemeHint();
+    document.documentElement.setAttribute('data-theme', hint.theme);
+    document.documentElement.setAttribute('data-color-scheme', hint.colorScheme);
     fetchAuthStatus()
       .then(setAuth)
-      .catch(() =>
-        setAuth({
-          authEnabled: false,
-          passwordAuthEnabled: false,
-          googleAuthEnabled: false,
-          authenticated: true,
-          username: null,
-          serverKeys: null,
-        })
+      .catch((err) =>
+        setAuthLoadErr(err instanceof Error ? err.message : '无法连接认证服务')
       );
   }, []);
 
@@ -1081,56 +1116,49 @@ export function App() {
     await logoutAccount();
     setAuth((prev) =>
       prev
-        ? { ...prev, authenticated: false, username: null, serverKeys: null }
+        ? { ...prev, authenticated: false, user: null }
         : {
-            authEnabled: true,
-            passwordAuthEnabled: true,
-            googleAuthEnabled: false,
+            authEnforced: true,
+            googleConfigured: true,
             authenticated: false,
-            username: null,
-            serverKeys: null,
+            user: null,
+            callbackUrl: `${window.location.origin}/api/auth/google/callback`,
           }
     );
   }, []);
+
+  if (authLoadErr) {
+    return (
+      <div className="tv-login-page">
+        <div className="tv-login-card">
+          <div className="tv-login-title">认证服务不可用</div>
+          <div className="tv-probe-box error">{authLoadErr}</div>
+        </div>
+      </div>
+    );
+  }
 
   if (!auth) {
     return (
       <div className="tv-login-page">
         <div className="tv-loading-badge" style={{ position: 'static', transform: 'none' }}>
           <span className="tv-spinner" />
-          <span>正在验证访问权限...</span>
+          <span>正在验证 Google 登录状态...</span>
         </div>
       </div>
     );
   }
 
-  if (auth.authEnabled && !auth.authenticated) {
+  if (!auth.authenticated || !auth.user) {
     return (
       <LoginScreen
-        passwordAuthEnabled={auth.passwordAuthEnabled}
-        googleAuthEnabled={auth.googleAuthEnabled}
-        onSuccess={(username, serverKeys) =>
-          setAuth((prev) => ({
-            authEnabled: true,
-            passwordAuthEnabled: prev?.passwordAuthEnabled ?? true,
-            googleAuthEnabled: prev?.googleAuthEnabled ?? false,
-            authenticated: true,
-            username,
-            serverKeys,
-          }))
-        }
+        googleConfigured={auth.googleConfigured}
+        callbackUrl={auth.callbackUrl}
       />
     );
   }
 
-  return (
-    <TradingTerminal
-      authEnabled={auth.authEnabled}
-      authUsername={auth.username}
-      serverKeys={auth.serverKeys}
-      onLogout={handleLogout}
-    />
-  );
+  return <TradingTerminal user={auth.user} onLogout={handleLogout} />;
 }
 
 export default App;

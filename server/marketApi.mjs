@@ -2,39 +2,37 @@ import http from 'node:http';
 import https from 'node:https';
 import tls from 'node:tls';
 import {
-  checkLoginRateLimit,
-  clearFailedLogin,
   clearSessionCookie,
   createOAuthStateCookie,
   getAuthenticatedUser,
-  getClientIp,
   getGoogleConfig,
-  getServerKeyStatus,
-  isAuthEnabled,
-  isGoogleAuthEnabled,
+  isAuthEnforced,
+  isGoogleConfigured,
   isGoogleEmailAllowed,
-  isPasswordAuthEnabled,
-  recordFailedLogin,
   resolvePublicOrigin,
   setSessionCookie,
   verifyAndClearOAuthState,
-  verifyCredentials,
 } from './auth.mjs';
+import {
+  getUserProxyConfig,
+  loadUserVault,
+  toPublicVault,
+  updateUserVault,
+} from './userStore.mjs';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-const initialEnvProxy = (
-  process.env.PROXY_URL ||
-  process.env.HTTPS_PROXY ||
-  process.env.HTTP_PROXY ||
-  ''
-).trim();
-
-let currentProxy = {
-  enabled: Boolean(initialEnvProxy),
-  url: initialEnvProxy,
-};
+// Optional host-level proxy solely for Google OAuth handshake before a user logs in
+function getServerOAuthProxy() {
+  const url = (
+    process.env.PROXY_URL ||
+    process.env.HTTPS_PROXY ||
+    process.env.HTTP_PROXY ||
+    ''
+  ).trim();
+  return { enabled: Boolean(url), url };
+}
 
 function fetchThroughHttpProxy(
   targetUrl,
@@ -112,11 +110,8 @@ function fetchThroughHttpProxy(
       return;
     }
 
-    // HTTPS target via HTTP CONNECT tunnel
     const targetPort = Number(target.port) || 443;
-    const connectHeaders = {
-      Host: `${target.hostname}:${targetPort}`,
-    };
+    const connectHeaders = { Host: `${target.hostname}:${targetPort}` };
     if (proxyAuth) connectHeaders['Proxy-Authorization'] = proxyAuth;
 
     const connectReq = http.request({
@@ -176,15 +171,16 @@ function fetchThroughHttpProxy(
   });
 }
 
-async function safePostBody(url, body, contentType, headers = {}, timeoutMs = 45000) {
+async function safePostBody(url, body, contentType, headers = {}, options = {}) {
+  const { proxyCfg = { enabled: false, url: '' }, timeoutMs = 45000 } = options;
   const reqHeaders = {
     'Content-Type': contentType,
     Accept: 'application/json',
     ...headers,
   };
 
-  if (currentProxy.enabled && currentProxy.url.trim()) {
-    return fetchThroughHttpProxy(url, currentProxy.url.trim(), reqHeaders, timeoutMs, 'POST', body);
+  if (proxyCfg.enabled && proxyCfg.url.trim()) {
+    return fetchThroughHttpProxy(url, proxyCfg.url.trim(), reqHeaders, timeoutMs, 'POST', body);
   }
 
   const controller = new AbortController();
@@ -205,13 +201,12 @@ async function safePostBody(url, body, contentType, headers = {}, timeoutMs = 45
   }
 }
 
-async function safePostJson(url, payload, headers = {}, timeoutMs = 45000) {
-  return safePostBody(url, JSON.stringify(payload), 'application/json', headers, timeoutMs);
+async function safePostJson(url, payload, headers = {}, options = {}) {
+  return safePostBody(url, JSON.stringify(payload), 'application/json', headers, options);
 }
 
 async function safeFetchText(url, headers = {}, options = {}) {
-  const { retries = 1, proxyOverride, timeoutMs = 8000 } = options;
-  const proxyCfg = proxyOverride ?? currentProxy;
+  const { retries = 1, proxyCfg = { enabled: false, url: '' }, timeoutMs = 8000 } = options;
 
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -359,7 +354,7 @@ function aggregateWeekly(daily) {
   return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
 }
 
-async function fetchSinaUSKlines(symbol, tf) {
+async function fetchSinaUSKlines(symbol, tf, proxyCfg) {
   const clean = symbol.toUpperCase().replace(/-/g, '.');
   let url;
   if (tf === '1d' || tf === '1w') {
@@ -373,7 +368,7 @@ async function fetchSinaUSKlines(symbol, tf) {
     )}&type=${sinaType}&___qn=3`;
   }
 
-  const text = await safeFetchText(url, { Referer: 'https://finance.sina.com.cn/' });
+  const text = await safeFetchText(url, { Referer: 'https://finance.sina.com.cn/' }, { proxyCfg });
   const rows = parseSinaJsonp(text);
   let candles = sanitizeCandles(
     rows.map((r) => ({
@@ -386,25 +381,17 @@ async function fetchSinaUSKlines(symbol, tf) {
     }))
   );
 
-  if (tf === '4h') {
-    candles = aggregateByBucket(candles, 14400);
-  } else if (tf === '1w') {
-    candles = aggregateWeekly(candles);
-  }
-
-  if (candles.length > 500) {
-    candles = candles.slice(-500);
-  }
-  if (candles.length === 0) {
-    throw new Error(`新浪美股未找到 ${symbol} 的 K 线数据`);
-  }
+  if (tf === '4h') candles = aggregateByBucket(candles, 14400);
+  else if (tf === '1w') candles = aggregateWeekly(candles);
+  if (candles.length > 500) candles = candles.slice(-500);
+  if (candles.length === 0) throw new Error(`新浪美股未找到 ${symbol} 的 K 线数据`);
   return candles;
 }
 
-async function fetchTencentQuotes(symbols) {
+async function fetchTencentQuotes(symbols, proxyCfg) {
   const queryList = symbols.map((s) => `us${s.toUpperCase().replace(/-/g, '.')}`).join(',');
   const url = `https://qt.gtimg.cn/q=${encodeURIComponent(queryList)}`;
-  const text = await safeFetchText(url, { Referer: 'https://gu.qq.com/' });
+  const text = await safeFetchText(url, { Referer: 'https://gu.qq.com/' }, { proxyCfg });
 
   const tickers = {};
   for (const line of text.split('\n')) {
@@ -429,13 +416,13 @@ async function fetchTencentQuotes(symbols) {
   return tickers;
 }
 
-async function fetchTencentDailyOrWeeklyKlines(symbol, tf) {
-  const quotes = await fetchTencentQuotes([symbol]);
+async function fetchTencentDailyOrWeeklyKlines(symbol, tf, proxyCfg) {
+  const quotes = await fetchTencentQuotes([symbol], proxyCfg);
   const txCode = quotes[symbol.toUpperCase()]?.txCode ?? `${symbol.toUpperCase()}.OQ`;
   const kind = tf === '1w' ? 'week' : 'day';
   const param = `us${txCode},${kind},,,400,qfq`;
   const url = `https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get?param=${encodeURIComponent(param)}`;
-  const text = await safeFetchText(url, { Referer: 'https://gu.qq.com/' });
+  const text = await safeFetchText(url, { Referer: 'https://gu.qq.com/' }, { proxyCfg });
   const json = JSON.parse(text);
   const node = json?.data?.[`us${txCode}`];
   const rows = node?.[`qfq${kind}`] ?? node?.[kind] ?? [];
@@ -453,7 +440,7 @@ async function fetchTencentDailyOrWeeklyKlines(symbol, tf) {
   return candles;
 }
 
-async function fetchYahooUSKlines(symbol, tf) {
+async function fetchYahooUSKlines(symbol, tf, proxyCfg) {
   const map = {
     '1m': { interval: '1m', range: '5d' },
     '5m': { interval: '5m', range: '1mo' },
@@ -468,7 +455,7 @@ async function fetchYahooUSKlines(symbol, tf) {
     symbol
   )}?interval=${cfg.interval}&range=${cfg.range}&includePrePost=false`;
 
-  const text = await safeFetchText(url, { Accept: 'application/json' }, { retries: 0 });
+  const text = await safeFetchText(url, { Accept: 'application/json' }, { retries: 0, proxyCfg });
   const json = JSON.parse(text);
   const result = json?.chart?.result?.[0];
   const timestamps = result?.timestamp ?? [];
@@ -551,10 +538,10 @@ function matchesAliases(text, aliases) {
   return false;
 }
 
-async function collectTargetNews(targets, finnhubKey, includeCnMacro) {
+async function collectTargetNews(targets, finnhubKey, includeCnMacro, proxyCfg) {
   const collected = [];
   const usedSources = new Set();
-  const key = (finnhubKey || process.env.FINNHUB_API_KEY || '').trim();
+  const key = (finnhubKey || '').trim();
 
   const usTargets = targets.filter((t) => t.market === 'us').slice(0, 8);
   const cryptoTargets = targets.filter((t) => t.market === 'crypto');
@@ -576,7 +563,7 @@ async function collectTargetNews(targets, finnhubKey, includeCnMacro) {
             const text = await safeFetchText(
               url,
               { Accept: 'application/json' },
-              { retries: 0, timeoutMs: 7000 }
+              { retries: 0, timeoutMs: 7000, proxyCfg }
             );
             const arr = JSON.parse(text);
             if (!Array.isArray(arr)) return;
@@ -596,7 +583,7 @@ async function collectTargetNews(targets, finnhubKey, includeCnMacro) {
               });
             }
           } catch {
-            // Isolate individual target errors
+            // Isolate per-target errors
           }
         })()
       );
@@ -611,7 +598,7 @@ async function collectTargetNews(targets, finnhubKey, includeCnMacro) {
           const text = await safeFetchText(
             url,
             { Accept: 'application/json' },
-            { retries: 0, timeoutMs: 7000 }
+            { retries: 0, timeoutMs: 7000, proxyCfg }
           );
           const arr = JSON.parse(text);
           if (!Array.isArray(arr)) return;
@@ -650,7 +637,7 @@ async function collectTargetNews(targets, finnhubKey, includeCnMacro) {
         const text = await safeFetchText(
           url,
           { Referer: 'https://finance.sina.com.cn/' },
-          { retries: 0, timeoutMs: 7000 }
+          { retries: 0, timeoutMs: 7000, proxyCfg }
         );
         const json = JSON.parse(text);
         const list = json?.result?.data ?? [];
@@ -718,14 +705,14 @@ async function collectTargetNews(targets, finnhubKey, includeCnMacro) {
   };
 }
 
-async function fetchBinanceViaServer(pathAndQuery) {
+async function fetchBinanceViaServer(pathAndQuery, proxyCfg) {
   let lastErr;
   for (const base of BINANCE_REST_BASES) {
     try {
       return await safeFetchText(
         `${base}${pathAndQuery}`,
         { Accept: 'application/json' },
-        { retries: 0 }
+        { retries: 0, proxyCfg }
       );
     } catch (err) {
       lastErr = err;
@@ -736,7 +723,7 @@ async function fetchBinanceViaServer(pathAndQuery) {
 
 /**
  * Shared Node HTTP request handler for all `/api/*` endpoints.
- * Used by both Vite dev server and the production Docker Node server.
+ * Enforces Google account login and strictly isolates secrets & proxy settings per Google user.
  */
 export async function handleApiRequest(req, res) {
   if (!req.url?.startsWith('/api/')) {
@@ -753,35 +740,34 @@ export async function handleApiRequest(req, res) {
   try {
     const parsed = new URL(req.url, 'http://127.0.0.1');
 
-    // Docker health check (always public)
+    // Public Docker health check
     if (parsed.pathname === '/api/health') {
       sendJson(200, { ok: true, uptime: Math.round(process.uptime()) });
       return true;
     }
 
-    // Auth status check (always public; never leaks serverKeys before login)
+    // Public auth status check (never leaks secrets or user vault before login)
     if (parsed.pathname === '/api/auth/status' && req.method === 'GET') {
-      const authEnabled = isAuthEnabled();
       const user = getAuthenticatedUser(req);
-      const authenticated = Boolean(user);
       sendJson(200, {
-        authEnabled,
-        passwordAuthEnabled: isPasswordAuthEnabled(),
-        googleAuthEnabled: isGoogleAuthEnabled(),
-        authenticated,
-        username: authenticated ? user : null,
-        serverKeys: authenticated ? getServerKeyStatus() : null,
+        authEnforced: isAuthEnforced(),
+        googleConfigured: isGoogleConfigured(),
+        authenticated: Boolean(user),
+        user: user
+          ? { email: user.email, name: user.name, picture: user.picture }
+          : null,
+        callbackUrl: `${resolvePublicOrigin(req)}/api/auth/google/callback`,
       });
       return true;
     }
 
     // Google OAuth 2.0 initiation
     if (parsed.pathname === '/api/auth/google/start' && req.method === 'GET') {
-      if (!isGoogleAuthEnabled()) {
+      if (!isGoogleConfigured()) {
         res.statusCode = 302;
         res.setHeader(
           'Location',
-          `/?auth_error=${encodeURIComponent('服务端尚未配置 Google 登录（GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET）')}`
+          `/?auth_error=${encodeURIComponent('服务端尚未配置 GOOGLE_CLIENT_ID 与 GOOGLE_CLIENT_SECRET')}`
         );
         res.end();
         return true;
@@ -813,8 +799,8 @@ export async function handleApiRequest(req, res) {
         res.end();
       };
 
-      if (!isGoogleAuthEnabled()) {
-        redirectWithError('服务端未开启 Google 登录');
+      if (!isGoogleConfigured()) {
+        redirectWithError('服务端尚未配置 Google OAuth 环境变量');
         return true;
       }
 
@@ -838,6 +824,7 @@ export async function handleApiRequest(req, res) {
       try {
         const { clientId, clientSecret } = getGoogleConfig();
         const redirectUri = `${resolvePublicOrigin(req)}/api/auth/google/callback`;
+        const oauthProxy = getServerOAuthProxy();
 
         const form = new URLSearchParams({
           code,
@@ -852,7 +839,7 @@ export async function handleApiRequest(req, res) {
           form.toString(),
           'application/x-www-form-urlencoded',
           {},
-          15000
+          { proxyCfg: oauthProxy, timeoutMs: 15000 }
         );
         const tokenJson = JSON.parse(tokenRes.text || '{}');
         if (tokenRes.status < 200 || tokenRes.status >= 300 || !tokenJson.access_token) {
@@ -868,27 +855,28 @@ export async function handleApiRequest(req, res) {
             Authorization: `Bearer ${tokenJson.access_token}`,
             Accept: 'application/json',
           },
-          { retries: 0, timeoutMs: 12000 }
+          { retries: 0, timeoutMs: 12000, proxyCfg: oauthProxy }
         );
         const profile = JSON.parse(profileText || '{}');
+        const sub = String(profile.sub || '').trim();
         const email = String(profile.email || '').trim().toLowerCase();
 
-        if (!email || profile.email_verified === false) {
+        if (!sub || !email || profile.email_verified === false) {
           redirectWithError('该 Google 账号邮箱未通过验证');
           return true;
         }
 
         if (!isGoogleEmailAllowed(email)) {
-          const hasAllowlist = Boolean(getGoogleConfig().allowedEmailsRaw);
-          redirectWithError(
-            hasAllowlist
-              ? `账号 ${email} 不在服务端允许的白名单（GOOGLE_ALLOWED_EMAILS）中`
-              : '服务端尚未配置允许登录的邮箱白名单（GOOGLE_ALLOWED_EMAILS），已出于安全默认拦截'
-          );
+          redirectWithError(`账号 ${email} 不在服务端允许的邮箱白名单（GOOGLE_ALLOWED_EMAILS）中`);
           return true;
         }
 
-        setSessionCookie(req, res, email);
+        setSessionCookie(req, res, {
+          sub,
+          email,
+          name: profile.name || email,
+          picture: profile.picture || '',
+        });
         res.statusCode = 302;
         res.setHeader('Location', '/');
         res.end();
@@ -901,75 +889,58 @@ export async function handleApiRequest(req, res) {
       }
     }
 
-    // Login endpoint
-    if (parsed.pathname === '/api/auth/login' && req.method === 'POST') {
-      const ip = getClientIp(req);
-      const limit = checkLoginRateLimit(ip);
-      if (limit.blocked) {
-        sendJson(429, {
-          error: `登录失败次数过多，请 ${limit.retryMinutes} 分钟后再试`,
-        });
-        return true;
-      }
-
-      const rawBody = await readRequestBody(req);
-      const body = JSON.parse(rawBody || '{}');
-      const username = typeof body.username === 'string' ? body.username : '';
-      const password = typeof body.password === 'string' ? body.password : '';
-
-      if (!verifyCredentials(username, password)) {
-        recordFailedLogin(ip);
-        sendJson(401, { error: '用户名或密码错误' });
-        return true;
-      }
-
-      clearFailedLogin(ip);
-      const authedUser = username.trim() || 'admin';
-      setSessionCookie(req, res, authedUser);
-      sendJson(200, {
-        ok: true,
-        username: authedUser,
-        serverKeys: getServerKeyStatus(),
-      });
-      return true;
-    }
-
-    // Logout endpoint
+    // Logout
     if (parsed.pathname === '/api/auth/logout' && req.method === 'POST') {
       clearSessionCookie(req, res);
       sendJson(200, { ok: true });
       return true;
     }
 
-    // ---- Auth gate for ALL remaining /api/* endpoints ----
-    if (isAuthEnabled() && !getAuthenticatedUser(req)) {
-      sendJson(401, { error: '未登录或会话已过期，请重新登录' });
+    // ---- Mandatory Google Account Auth Gate for ALL remaining /api/* endpoints ----
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      sendJson(401, { error: '请先登录 Google 账号后访问' });
       return true;
     }
 
-    // Proxy settings sync
-    if (parsed.pathname === '/api/settings/proxy') {
-      if (req.method === 'POST') {
-        const rawBody = await readRequestBody(req);
-        const body = JSON.parse(rawBody || '{}');
-        currentProxy = {
-          enabled: Boolean(body.enabled),
-          url: typeof body.url === 'string' ? body.url.trim() : '',
-        };
-        sendJson(200, { ok: true, proxy: currentProxy });
+    // Load THIS authenticated user's isolated encrypted vault
+    const vault = loadUserVault(user);
+    const userProxy = getUserProxyConfig(vault);
+
+    // Per-account encrypted vault read / update / secret deletion
+    if (parsed.pathname === '/api/user/vault') {
+      if (req.method === 'GET') {
+        sendJson(200, toPublicVault(vault));
         return true;
       }
-      sendJson(200, { proxy: currentProxy });
+      if (req.method === 'PUT') {
+        const rawBody = await readRequestBody(req);
+        const body = JSON.parse(rawBody || '{}');
+        const updated = updateUserVault(user, body);
+        sendJson(200, toPublicVault(updated));
+        return true;
+      }
+    }
+
+    if (parsed.pathname === '/api/user/secret' && req.method === 'DELETE') {
+      const field = parsed.searchParams.get('field') || '';
+      if (!['finnhubKey', 'aiApiKey', 'jevApiKey', 'proxyUrl'].includes(field)) {
+        sendJson(400, { error: 'Invalid secret field' });
+        return true;
+      }
+      const updated = updateUserVault(user, { secrets: { [field]: '' } });
+      sendJson(200, toPublicVault(updated));
       return true;
     }
 
-    // Proxy connectivity test
+    // Per-account proxy connectivity test (uses submitted URL or user's saved encrypted proxyUrl)
     if (parsed.pathname === '/api/proxy/test' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
+      const submittedUrl = typeof body.url === 'string' ? body.url.trim() : '';
       const testProxy = {
         enabled: Boolean(body.enabled),
-        url: typeof body.url === 'string' ? body.url.trim() : '',
+        url: submittedUrl || vault.secrets.proxyUrl || '',
       };
 
       const probe = async (url, headers = {}) => {
@@ -977,7 +948,7 @@ export async function handleApiRequest(req, res) {
         try {
           await safeFetchText(url, headers, {
             retries: 0,
-            proxyOverride: testProxy,
+            proxyCfg: testProxy,
             timeoutMs: 6000,
           });
           return { ok: true, ms: Date.now() - t0 };
@@ -1004,19 +975,21 @@ export async function handleApiRequest(req, res) {
       return true;
     }
 
-    // TypeSafe AI Jev (System One) proxy
+    // TypeSafe AI Jev (System One) proxy — strictly uses THIS user's encrypted Jev key & proxy
     if (parsed.pathname === '/api/jev/systemone' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
-      const endpoint = String(body.endpoint || 'https://api.typesafe.ai/v1/systemone').trim();
-      const apiKey = String(body.apiKey || process.env.TYPESAFE_API_KEY || '').trim();
-      const model = String(body.model || 'jev-latest').trim();
+      const endpoint = String(
+        body.endpoint || vault.preferences.jevEndpoint || 'https://api.typesafe.ai/v1/systemone'
+      ).trim();
+      const apiKey = String(body.apiKey || vault.secrets.jevApiKey || '').trim();
+      const model = String(body.model || vault.preferences.jevModel || 'jev-latest').trim();
       const state = body.state;
       const questions = body.questions;
 
       if (!apiKey) {
         sendJson(400, {
-          error: '请先在「设置 → AI 分析引擎」中填入 TypeSafe AI (Jev) API Key',
+          error: '请先在「设置 → AI 分析引擎」中保存你的 TypeSafe AI (Jev) API Key',
         });
         return true;
       }
@@ -1030,7 +1003,7 @@ export async function handleApiRequest(req, res) {
         endpoint,
         { model, state, questions },
         { Authorization: `Bearer ${apiKey}` },
-        15000
+        { proxyCfg: userProxy, timeoutMs: 15000 }
       );
 
       let parsedResp = {};
@@ -1057,20 +1030,20 @@ export async function handleApiRequest(req, res) {
       return true;
     }
 
-    // OpenAI-compatible AI completion proxy (DeepSeek / Gemini / GPT / Ollama)
+    // OpenAI-compatible AI completion proxy — strictly uses THIS user's encrypted AI key & proxy
     if (parsed.pathname === '/api/ai/chat' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
-      const baseUrl = String(body.baseUrl || process.env.AI_BASE_URL || '')
+      const baseUrl = String(body.baseUrl || vault.preferences.aiBaseUrl || '')
         .trim()
         .replace(/\/+$/, '');
-      const apiKey = String(body.apiKey || process.env.AI_API_KEY || '').trim();
-      const model = String(body.model || process.env.AI_MODEL || '').trim();
+      const apiKey = String(body.apiKey || vault.secrets.aiApiKey || '').trim();
+      const model = String(body.model || vault.preferences.aiModel || '').trim();
       const messages = Array.isArray(body.messages) ? body.messages : [];
       const temperature = typeof body.temperature === 'number' ? body.temperature : 0.3;
 
       if (!baseUrl || !model || messages.length === 0) {
-        sendJson(400, { error: '请先在「设置 → AI 分析」或服务端环境变量中配置 API 地址、模型与 Key' });
+        sendJson(400, { error: '请先在「设置 → AI 分析引擎」中保存你的 AI 配置与 Key' });
         return true;
       }
 
@@ -1082,7 +1055,12 @@ export async function handleApiRequest(req, res) {
       if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
       const t0 = Date.now();
-      const upstream = await safePostJson(endpoint, { model, messages, temperature }, headers, 60000);
+      const upstream = await safePostJson(
+        endpoint,
+        { model, messages, temperature },
+        headers,
+        { proxyCfg: userProxy, timeoutMs: 60000 }
+      );
 
       let parsedResp = {};
       try {
@@ -1114,23 +1092,23 @@ export async function handleApiRequest(req, res) {
       return true;
     }
 
-    // Proactive target news collection
+    // Proactive target news collection — strictly uses THIS user's encrypted Finnhub key & proxy
     if (parsed.pathname === '/api/news/collect' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
       const targets = Array.isArray(body.targets) ? body.targets : [];
-      const finnhubKey = typeof body.finnhubKey === 'string' ? body.finnhubKey : '';
+      const finnhubKey = String(body.finnhubKey || vault.secrets.finnhubKey || '').trim();
       const includeCnMacro = Boolean(body.includeCnMacro);
       if (targets.length === 0) {
         sendJson(200, { items: [], sources: [], fetchedAt: Math.floor(Date.now() / 1000) });
         return true;
       }
-      const result = await collectTargetNews(targets, finnhubKey, includeCnMacro);
+      const result = await collectTargetNews(targets, finnhubKey, includeCnMacro, userProxy);
       sendJson(200, result);
       return true;
     }
 
-    // Crypto REST proxy
+    // Crypto REST proxy — uses THIS user's proxy
     if (parsed.pathname === '/api/crypto/klines') {
       const symbol = (parsed.searchParams.get('symbol') ?? '').trim().toUpperCase();
       const interval = (parsed.searchParams.get('interval') ?? '15m').trim();
@@ -1142,7 +1120,8 @@ export async function handleApiRequest(req, res) {
       const text = await fetchBinanceViaServer(
         `/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(
           interval
-        )}&limit=${encodeURIComponent(limit)}`
+        )}&limit=${encodeURIComponent(limit)}`,
+        userProxy
       );
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -1162,7 +1141,7 @@ export async function handleApiRequest(req, res) {
         .map((s) => s.trim().toUpperCase())
         .filter(Boolean);
       const encoded = encodeURIComponent(JSON.stringify(list));
-      const text = await fetchBinanceViaServer(`/ticker/24hr?symbols=${encoded}`);
+      const text = await fetchBinanceViaServer(`/ticker/24hr?symbols=${encoded}`, userProxy);
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
@@ -1170,7 +1149,7 @@ export async function handleApiRequest(req, res) {
       return true;
     }
 
-    // US stock batch quotes
+    // US stock batch quotes — uses THIS user's proxy
     if (parsed.pathname === '/api/us/quotes') {
       const symbolsParam = parsed.searchParams.get('symbols') ?? '';
       const symbols = symbolsParam
@@ -1181,12 +1160,12 @@ export async function handleApiRequest(req, res) {
         sendJson(400, { error: 'Missing symbols parameter' });
         return true;
       }
-      const tickers = await fetchTencentQuotes(symbols);
+      const tickers = await fetchTencentQuotes(symbols, userProxy);
       sendJson(200, { tickers, provider: 'tencent' });
       return true;
     }
 
-    // US stock K-lines
+    // US stock K-lines — uses THIS user's proxy
     if (parsed.pathname === '/api/us/klines') {
       const symbol = (parsed.searchParams.get('symbol') ?? '').trim().toUpperCase();
       const tf = (parsed.searchParams.get('tf') ?? '15m').trim();
@@ -1204,17 +1183,17 @@ export async function handleApiRequest(req, res) {
         try {
           let candles;
           if (p === 'sina') {
-            candles = await fetchSinaUSKlines(symbol, tf);
+            candles = await fetchSinaUSKlines(symbol, tf, userProxy);
           } else if (p === 'tencent') {
             if (tf !== '1d' && tf !== '1w') continue;
-            candles = await fetchTencentDailyOrWeeklyKlines(symbol, tf);
+            candles = await fetchTencentDailyOrWeeklyKlines(symbol, tf, userProxy);
           } else {
-            candles = await fetchYahooUSKlines(symbol, tf);
+            candles = await fetchYahooUSKlines(symbol, tf, userProxy);
           }
 
           let ticker = undefined;
           try {
-            const qMap = await fetchTencentQuotes([symbol]);
+            const qMap = await fetchTencentQuotes([symbol], userProxy);
             ticker = qMap[symbol];
           } catch {
             // Optional quote attach

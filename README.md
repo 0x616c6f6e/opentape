@@ -12,22 +12,21 @@
   - **System 2（DeepSeek / Gemini / OpenAI GPT / 自定义 Ollama）**：一键生成基于真实 K 线、技术指标与目标新闻的交易台盘面诊断简报，并支持交互式追问与新闻中文解读。
 - **终端设置中心（`Ctrl+,`）**：支持红涨绿跌 / 绿涨红跌切换、深浅主题、网格/最新价线/磁铁光标、HTTP/HTTPS 代理隧道与一键连通性测试。
 
-## 安全部署与账号登录（公网服务器推荐）
+## 强制 Google 登录与按账号加密隔离
 
-在公网服务器（如 1Panel / VPS）部署时，强烈建议设置 `AUTH_PASSWORD` 开启内置登录鉴权，并将敏感 Key 交给服务端环境变量托管：
+OpenTape 默认**强制要求 Google 账号登录**，所有敏感数据（Finnhub Key、DeepSeek/Gemini/GPT Key、Jev Key、个人 HTTP 代理地址）与看盘偏好、新闻监控配置均**严格绑定到各自的 Google 账号**，使用 **AES-256-GCM** 加密存储在 `/app/data/users/` 目录中：
+- 账号 A 与账号 B 完全隔离，互相不可见、不共享任何 Key 或代理。
+- 敏感 Key 绝不存入浏览器 `localStorage`，也不会以明文返回前端（界面仅显示脱敏掩码）。
+- 更换电脑或手机登录同一个 Google 账号，所有配置与密钥自动同步。
 
 | 环境变量 | 说明 |
 |---|---|
-| `AUTH_USERNAME` | 登录用户名（默认 `admin`） |
-| `AUTH_PASSWORD` | 登录密码；**设置非空即自动开启全站与 `/api/*` 登录保护**（HttpOnly HMAC-SHA256 会话，含防爆破限流） |
-| `AUTH_SECRET` | 可选，用于签发会话 Cookie 的自定义密钥 |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | 可选，配置后开启 **Google OAuth 2.0 一键登录**（可单独使用或与账号密码并存），回调地址填写 `https://你的域名/api/auth/google/callback` |
-| `GOOGLE_ALLOWED_EMAILS` | 允许登录的 Google 邮箱白名单（逗号分隔，如 `you@gmail.com`；未设置时默认拦截防止公网陌生人登录） |
-| `PUBLIC_BASE_URL` | 可选，显式指定站点公网根地址（如 `https://tape.example.com`），不填则自动从反代请求头识别 |
-| `FINNHUB_API_KEY` | 服务端托管的 Finnhub Key（新闻采集自动使用，不暴露给浏览器） |
-| `AI_API_KEY` / `AI_BASE_URL` / `AI_MODEL` | 服务端托管的 DeepSeek / Gemini / GPT 接口配置（不暴露给浏览器） |
-| `TYPESAFE_API_KEY` | 服务端托管的 Jev (TypeSafe AI) Key（不暴露给浏览器） |
-| `PROXY_URL` | 可选 HTTP/HTTPS 代理地址 |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | **必填**，Google OAuth 2.0 凭据；回调地址配置为 `https://你的域名/api/auth/google/callback` |
+| `AUTH_SECRET` | **强烈建议必填**，用于签发 HttpOnly 会话 Cookie 与派生 AES-256-GCM 主加密密钥 |
+| `GOOGLE_ALLOWED_EMAILS` | 可选，限制允许登录的 Gmail 白名单（逗号分隔）；留空或 `*` 允许任意 Google 账号独立隔离使用 |
+| `PUBLIC_BASE_URL` | 可选，显式指定公网根地址（如 `https://tape.example.com`） |
+| `DATA_DIR` | 加密用户库目录，Docker 默认 `/app/data`（请务必挂载持久卷 `-v ./data:/app/data`） |
+| `PROXY_URL` | 可选，仅用于 OAuth 握手阶段服务端连接 Google（用户登录后各自使用自己账号内保存的代理） |
 
 ## 本地开发
 

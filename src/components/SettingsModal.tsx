@@ -4,8 +4,10 @@ import {
   Globe,
   Palette,
   RotateCcw,
+  ShieldCheck,
   Sliders,
   Sparkles,
+  Trash2,
   X,
   XCircle,
   Zap,
@@ -20,16 +22,23 @@ import {
 } from '../types/settings';
 import { testAIConnection } from '../services/aiAnalysisService';
 import { testJevConnection } from '../services/jevService';
-import { ServerKeyStatus } from '../services/authService';
+import {
+  GoogleUser,
+  SecretFieldName,
+  UserVaultSecretStatus,
+} from '../services/authService';
 
 export type SettingsTab = 'appearance' | 'chart' | 'network' | 'ai';
 
 interface SettingsModalProps {
   open: boolean;
   initialTab?: SettingsTab;
+  user: GoogleUser | null;
   settings: AppSettings;
-  serverKeys: ServerKeyStatus | null;
+  secretStatus: UserVaultSecretStatus;
   onUpdate: (patch: Partial<AppSettings>) => void;
+  onSaveSecret: (field: SecretFieldName, value: string) => Promise<void>;
+  onDeleteSecret: (field: SecretFieldName) => Promise<void>;
   onReset: () => void;
   onClose: () => void;
 }
@@ -51,9 +60,12 @@ const REFRESH_OPTIONS = [
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   initialTab = 'appearance',
+  user,
   settings,
-  serverKeys,
+  secretStatus,
   onUpdate,
+  onSaveSecret,
+  onDeleteSecret,
   onReset,
   onClose,
 }) => {
@@ -66,6 +78,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [jevTesting, setJevTesting] = useState(false);
   const [jevTestMsg, setJevTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Local draft inputs for secrets (cleared immediately after encrypted save to server!)
+  const [drafts, setDrafts] = useState<Record<SecretFieldName, string>>({
+    finnhubKey: '',
+    aiApiKey: '',
+    jevApiKey: '',
+    proxyUrl: '',
+  });
+  const [savingField, setSavingField] = useState<SecretFieldName | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
   useEffect(() => {
     if (open) {
       setTab(initialTab);
@@ -73,6 +95,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTestError(null);
       setAiTestMsg(null);
       setJevTestMsg(null);
+      setSavedNotice(null);
+      setDrafts({ finnhubKey: '', aiApiKey: '', jevApiKey: '', proxyUrl: '' });
     }
   }, [open, initialTab]);
 
@@ -87,12 +111,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open) return null;
 
+  const commitSecret = async (field: SecretFieldName, explicitVal?: string) => {
+    const val = (explicitVal ?? drafts[field]).trim();
+    if (!val) return;
+    setSavingField(field);
+    setSavedNotice(null);
+    try {
+      await onSaveSecret(field, val);
+      setDrafts((prev) => ({ ...prev, [field]: '' }));
+      setSavedNotice('已使用 AES-256-GCM 加密保存至你的 Google 账号');
+    } finally {
+      setSavingField(null);
+    }
+  };
+
+  const clearSecret = async (field: SecretFieldName) => {
+    setSavingField(field);
+    setSavedNotice(null);
+    try {
+      await onDeleteSecret(field);
+      setSavedNotice('已从你的账号密钥库移除');
+    } finally {
+      setSavingField(null);
+    }
+  };
+
   const handleTestProxy = async () => {
     setTesting(true);
     setTestResult(null);
     setTestError(null);
     try {
-      const res = await testProxyConnectivity(settings.proxyEnabled, settings.proxyUrl);
+      const res = await testProxyConnectivity(settings.proxyEnabled, drafts.proxyUrl.trim());
       setTestResult(res);
     } catch (err) {
       setTestError(err instanceof Error ? err.message : '测试失败');
@@ -115,7 +164,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setAiTesting(true);
     setAiTestMsg(null);
     try {
-      const res = await testAIConnection(settings);
+      const res = await testAIConnection({
+        aiBaseUrl: settings.aiBaseUrl,
+        aiModel: settings.aiModel,
+        aiApiKey: drafts.aiApiKey.trim(),
+      });
       setAiTestMsg({ ok: true, text: `连通成功 · 模型 ${res.model} (${res.ms}ms)` });
     } catch (err) {
       setAiTestMsg({ ok: false, text: err instanceof Error ? err.message : 'AI 接口连接失败' });
@@ -128,7 +181,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setJevTesting(true);
     setJevTestMsg(null);
     try {
-      const res = await testJevConnection(settings);
+      const res = await testJevConnection({
+        jevEndpoint: settings.jevEndpoint,
+        jevModel: settings.jevModel,
+        jevApiKey: drafts.jevApiKey.trim(),
+      });
       setJevTestMsg({
         ok: true,
         text: `Jev 连通成功 · ${res.model} (${res.ms}ms · 利好置信 ${(res.prob * 100).toFixed(0)}%)`,
@@ -145,7 +202,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       <div className="tv-settings-modal" onMouseDown={(e) => e.stopPropagation()}>
         {/* Header */}
         <div className="tv-settings-header">
-          <span className="tv-settings-title">终端设置</span>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <span className="tv-settings-title">终端设置</span>
+            {user && (
+              <span style={{ fontSize: 11.5, color: 'var(--text-secondary)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <ShieldCheck size={12} style={{ color: 'var(--up)' }} />
+                <span>当前账号：{user.email}（密钥独立加密保存，跨设备同步）</span>
+              </span>
+            )}
+          </div>
           <button className="tv-btn tv-btn-icon" onClick={onClose} title="关闭 (Esc)">
             <X size={16} />
           </button>
@@ -153,7 +218,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Body */}
         <div className="tv-settings-body">
-          {/* Left Navigation */}
           <nav className="tv-settings-nav">
             <button
               className={`tv-settings-nav-item ${tab === 'appearance' ? 'active' : ''}`}
@@ -185,8 +249,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
           </nav>
 
-          {/* Right Content */}
           <div className="tv-settings-content">
+            {savedNotice && (
+              <div
+                className="tv-probe-box"
+                style={{ marginTop: 0, marginBottom: 12, color: '#26a69a', borderColor: 'rgba(38,166,154,0.35)' }}
+              >
+                ✓ {savedNotice}
+              </div>
+            )}
+
             {tab === 'appearance' && (
               <div className="tv-settings-section">
                 <div className="tv-setting-block">
@@ -306,9 +378,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="tv-settings-section">
                 <div className="tv-setting-row">
                   <div>
-                    <div className="tv-setting-label">启用 HTTP 代理</div>
+                    <div className="tv-setting-label">启用个人 HTTP 代理</div>
                     <div className="tv-setting-desc">
-                      开启后，美股与加密货币 REST 请求将经本地 HTTP 代理转发（适合访问 Yahoo / Binance）
+                      仅对你当前 Google 账号的请求生效，不影响其他账号
                     </div>
                   </div>
                   <button
@@ -322,21 +394,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="tv-setting-block">
-                  <div className="tv-setting-label">代理服务器地址</div>
-                  <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+                  <div className="tv-setting-label">
+                    代理服务器地址
+                    {secretStatus.proxyUrl.configured && (
+                      <span className="tv-server-key-badge">
+                        ✓ 已加密保存 ({secretStatus.proxyUrl.masked})
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                     <input
                       className="tv-input"
-                      value={settings.proxyUrl}
-                      onChange={(e) => onUpdate({ proxyUrl: e.target.value })}
-                      placeholder="例如：http://127.0.0.1:7890"
+                      value={drafts.proxyUrl}
+                      onChange={(e) => setDrafts((p) => ({ ...p, proxyUrl: e.target.value }))}
+                      placeholder={
+                        secretStatus.proxyUrl.configured
+                          ? '输入新代理地址以覆盖，或直接点测试'
+                          : '例如：http://127.0.0.1:7890'
+                      }
                     />
                     <button
-                      className="tv-btn active"
+                      className="tv-btn tv-btn-primary"
                       style={{ height: 32, padding: '0 12px' }}
+                      disabled={!drafts.proxyUrl.trim() || savingField === 'proxyUrl'}
+                      onClick={() => commitSecret('proxyUrl')}
+                    >
+                      保存
+                    </button>
+                    {secretStatus.proxyUrl.configured && (
+                      <button
+                        className="tv-btn tv-btn-icon"
+                        style={{ height: 32, width: 32 }}
+                        onClick={() => clearSecret('proxyUrl')}
+                        title="清除已保存代理地址"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                    <button
+                      className="tv-btn active"
+                      style={{ height: 32, padding: '0 10px' }}
                       disabled={testing}
                       onClick={handleTestProxy}
                     >
-                      {testing ? '测试中...' : '测试连通性'}
+                      {testing ? '测试中' : '测试'}
                     </button>
                   </div>
 
@@ -346,16 +447,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <button
                         key={p.url}
                         className="tv-preset-chip"
-                        onClick={() => onUpdate({ proxyUrl: p.url, proxyEnabled: true })}
+                        onClick={() => {
+                          onUpdate({ proxyEnabled: true });
+                          commitSecret('proxyUrl', p.url);
+                        }}
                       >
                         {p.label}
                       </button>
                     ))}
                   </div>
 
-                  {testError && (
-                    <div className="tv-probe-box error">{testError}</div>
-                  )}
+                  {testError && <div className="tv-probe-box error">{testError}</div>}
 
                   {testResult && (
                     <div className="tv-probe-box tabular-nums">
@@ -427,28 +529,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="tv-setting-block">
                   <div className="tv-setting-label">
-                    Finnhub 美股实时 WebSocket / 新闻 Key（可选）
-                    {serverKeys?.finnhub && (
-                      <span className="tv-server-key-badge">✓ 服务端已托管</span>
+                    Finnhub 新闻 API Key（按账号加密存储）
+                    {secretStatus.finnhubKey.configured && (
+                      <span className="tv-server-key-badge">
+                        ✓ 已保存 ({secretStatus.finnhubKey.masked})
+                      </span>
                     )}
                   </div>
                   <div className="tv-setting-desc">
-                    {serverKeys?.finnhub
-                      ? '服务端已配置 FINNHUB_API_KEY（新闻采集自动生效且不暴露给浏览器）；如需开启盘中 WebSocket 也可在此单独填写'
-                      : '配置免费的 finnhub.io Token 后，美股盘中将启用逐笔成交实时推送与个股新闻'}
+                    仅保存在你当前 Google 账号的加密密钥库中，用于后端采集美股/加密货币精准新闻，浏览器 F12 不可见
                   </div>
-                  <input
-                    className="tv-input"
-                    style={{ marginTop: 6 }}
-                    type="password"
-                    value={settings.finnhubKey}
-                    onChange={(e) => onUpdate({ finnhubKey: e.target.value })}
-                    placeholder={
-                      serverKeys?.finnhub
-                        ? '已由服务端环境变量托管（留空即使用服务端 Key）'
-                        : '粘贴 Finnhub API Key（留空则使用定时轮询）'
-                    }
-                  />
+                  <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                    <input
+                      className="tv-input"
+                      type="password"
+                      value={drafts.finnhubKey}
+                      onChange={(e) => setDrafts((p) => ({ ...p, finnhubKey: e.target.value }))}
+                      placeholder={
+                        secretStatus.finnhubKey.configured
+                          ? '已加密保存（输入新 Key 点击保存可覆盖）'
+                          : '粘贴你的 Finnhub API Key...'
+                      }
+                    />
+                    <button
+                      className="tv-btn tv-btn-primary"
+                      style={{ height: 32, padding: '0 12px' }}
+                      disabled={!drafts.finnhubKey.trim() || savingField === 'finnhubKey'}
+                      onClick={() => commitSecret('finnhubKey')}
+                    >
+                      保存
+                    </button>
+                    {secretStatus.finnhubKey.configured && (
+                      <button
+                        className="tv-btn tv-btn-icon"
+                        style={{ height: 32, width: 32 }}
+                        onClick={() => clearSecret('finnhubKey')}
+                        title="清除已保存 Finnhub Key"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             )}
@@ -464,35 +585,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </span>
                   </div>
                   <div className="tv-setting-desc" style={{ marginBottom: 10 }}>
-                    70~300ms 强类型概率决策模型，专用于「目标新闻毫秒级初筛」与「自选池实时状态扫描」（自动复用代理）
+                    70~300ms 强类型概率决策模型，专用于「目标新闻毫秒级初筛」与「自选池实时状态扫描」
                   </div>
 
                   <div className="tv-setting-block">
                     <div className="tv-setting-label">
                       TypeSafe AI (Jev) API Key
-                      {serverKeys?.jev && (
-                        <span className="tv-server-key-badge">✓ 服务端已托管</span>
+                      {secretStatus.jevApiKey.configured && (
+                        <span className="tv-server-key-badge">
+                          ✓ 已保存 ({secretStatus.jevApiKey.masked})
+                        </span>
                       )}
                     </div>
-                    <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                    <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
                       <input
                         className="tv-input"
                         type="password"
-                        value={settings.jevApiKey}
-                        onChange={(e) => onUpdate({ jevApiKey: e.target.value })}
+                        value={drafts.jevApiKey}
+                        onChange={(e) => setDrafts((p) => ({ ...p, jevApiKey: e.target.value }))}
                         placeholder={
-                          serverKeys?.jev
-                            ? '已由服务端 TYPESAFE_API_KEY 托管（留空即可直接使用）'
+                          secretStatus.jevApiKey.configured
+                            ? '已加密保存（输入新 Key 点击保存可覆盖）'
                             : '粘贴 TYPESAFE_API_KEY...'
                         }
                       />
                       <button
+                        className="tv-btn tv-btn-primary"
+                        style={{ height: 32, padding: '0 12px' }}
+                        disabled={!drafts.jevApiKey.trim() || savingField === 'jevApiKey'}
+                        onClick={() => commitSecret('jevApiKey')}
+                      >
+                        保存
+                      </button>
+                      {secretStatus.jevApiKey.configured && (
+                        <button
+                          className="tv-btn tv-btn-icon"
+                          style={{ height: 32, width: 32 }}
+                          onClick={() => clearSecret('jevApiKey')}
+                          title="清除 Jev Key"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                      <button
                         className="tv-btn active"
-                        style={{ height: 34, padding: '0 12px' }}
+                        style={{ height: 32, padding: '0 10px' }}
                         disabled={jevTesting}
                         onClick={handleTestJev}
                       >
-                        {jevTesting ? '测试中...' : '测试 Jev'}
+                        {jevTesting ? '测试中' : '测试'}
                       </button>
                     </div>
                     {jevTestMsg && (
@@ -570,7 +711,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     System 2 · 深度分析大模型（盘面简报 & 新闻深度解读）
                   </div>
                   <div className="tv-setting-desc">
-                    已预留 DeepSeek、Gemini、OpenAI GPT 及自定义/Ollama，自动复用代理设置
+                    已预留 DeepSeek、Gemini、OpenAI GPT 及自定义/Ollama，Key 仅归属你当前 Google 账号
                   </div>
 
                   <div className="tv-scheme-grid">
@@ -593,29 +734,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="tv-setting-block">
                   <div className="tv-setting-label">
                     API Key
-                    {serverKeys?.ai && (
-                      <span className="tv-server-key-badge">✓ 服务端已托管</span>
+                    {secretStatus.aiApiKey.configured && (
+                      <span className="tv-server-key-badge">
+                        ✓ 已保存 ({secretStatus.aiApiKey.masked})
+                      </span>
                     )}
                   </div>
-                  <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                  <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
                     <input
                       className="tv-input"
                       type="password"
-                      value={settings.aiApiKey}
-                      onChange={(e) => onUpdate({ aiApiKey: e.target.value })}
+                      value={drafts.aiApiKey}
+                      onChange={(e) => setDrafts((p) => ({ ...p, aiApiKey: e.target.value }))}
                       placeholder={
-                        serverKeys?.ai
-                          ? '已由服务端 AI_API_KEY 托管（留空即使用服务端 Key，不暴露给浏览器）'
+                        secretStatus.aiApiKey.configured
+                          ? '已加密保存（输入新 Key 点击保存可覆盖）'
                           : `粘贴 ${AI_PROVIDER_PRESETS[settings.aiProvider].name} API Key...`
                       }
                     />
                     <button
-                      className="tv-btn active"
+                      className="tv-btn tv-btn-primary"
                       style={{ height: 32, padding: '0 12px' }}
+                      disabled={!drafts.aiApiKey.trim() || savingField === 'aiApiKey'}
+                      onClick={() => commitSecret('aiApiKey')}
+                    >
+                      保存
+                    </button>
+                    {secretStatus.aiApiKey.configured && (
+                      <button
+                        className="tv-btn tv-btn-icon"
+                        style={{ height: 32, width: 32 }}
+                        onClick={() => clearSecret('aiApiKey')}
+                        title="清除已保存 AI Key"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                    <button
+                      className="tv-btn active"
+                      style={{ height: 32, padding: '0 10px' }}
                       disabled={aiTesting}
                       onClick={handleTestAI}
                     >
-                      {aiTesting ? '测试中...' : '测试接口'}
+                      {aiTesting ? '测试中' : '测试'}
                     </button>
                   </div>
                   {AI_PROVIDER_PRESETS[settings.aiProvider].needsProxyHint && (
@@ -689,7 +850,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
 
-        {/* Footer */}
         <div className="tv-settings-footer">
           <button
             className="tv-btn"
@@ -698,11 +858,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onReset();
               setTestResult(null);
               setTestError(null);
+              setAiTestMsg(null);
+              setJevTestMsg(null);
             }}
             disabled={JSON.stringify(settings) === JSON.stringify(DEFAULT_SETTINGS)}
           >
             <RotateCcw size={13} />
-            <span>恢复默认</span>
+            <span>恢复偏好默认</span>
           </button>
           <button className="tv-btn tv-btn-primary" onClick={onClose}>
             完成

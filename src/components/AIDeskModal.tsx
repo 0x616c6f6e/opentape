@@ -9,7 +9,7 @@ import {
 } from '../types/market';
 import { AI_PROVIDER_PRESETS, AppSettings } from '../types/settings';
 import { NewsArticle } from '../services/newsMonitorService';
-import { ServerKeyStatus } from '../services/authService';
+import { UserVaultSecretStatus } from '../services/authService';
 import {
   AIChatMessage,
   buildMarketContextSnapshot,
@@ -26,7 +26,7 @@ interface AIDeskModalProps {
   ticker?: TickerData;
   newsArticles: NewsArticle[];
   settings: AppSettings;
-  serverKeys: ServerKeyStatus | null;
+  secretStatus: UserVaultSecretStatus;
   onClose: () => void;
   onOpenAISettings: () => void;
 }
@@ -47,7 +47,7 @@ export const AIDeskModal: React.FC<AIDeskModalProps> = ({
   ticker,
   newsArticles,
   settings,
-  serverKeys,
+  secretStatus,
   onClose,
   onOpenAISettings,
 }) => {
@@ -67,9 +67,9 @@ export const AIDeskModal: React.FC<AIDeskModalProps> = ({
   );
 
   const hasConfig = Boolean(
-    (settings.aiBaseUrl.trim() || serverKeys?.aiBaseUrl) &&
-      (settings.aiModel.trim() || serverKeys?.aiModel) &&
-      (settings.aiApiKey.trim() || serverKeys?.ai || settings.aiProvider === 'custom')
+    settings.aiBaseUrl.trim() &&
+      settings.aiModel.trim() &&
+      (secretStatus.aiApiKey.configured || settings.aiProvider === 'custom')
   );
 
   useEffect(() => {

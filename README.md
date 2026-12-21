@@ -12,6 +12,20 @@
   - **System 2（DeepSeek / Gemini / OpenAI GPT / 自定义 Ollama）**：一键生成基于真实 K 线、技术指标与目标新闻的交易台盘面诊断简报，并支持交互式追问与新闻中文解读。
 - **终端设置中心（`Ctrl+,`）**：支持红涨绿跌 / 绿涨红跌切换、深浅主题、网格/最新价线/磁铁光标、HTTP/HTTPS 代理隧道与一键连通性测试。
 
+## 安全部署与账号登录（公网服务器推荐）
+
+在公网服务器（如 1Panel / VPS）部署时，强烈建议设置 `AUTH_PASSWORD` 开启内置登录鉴权，并将敏感 Key 交给服务端环境变量托管：
+
+| 环境变量 | 说明 |
+|---|---|
+| `AUTH_USERNAME` | 登录用户名（默认 `admin`） |
+| `AUTH_PASSWORD` | 登录密码；**设置非空即自动开启全站与 `/api/*` 登录保护**（HttpOnly HMAC-SHA256 会话，含防爆破限流） |
+| `AUTH_SECRET` | 可选，用于签发会话 Cookie 的自定义密钥 |
+| `FINNHUB_API_KEY` | 服务端托管的 Finnhub Key（新闻采集自动使用，不暴露给浏览器） |
+| `AI_API_KEY` / `AI_BASE_URL` / `AI_MODEL` | 服务端托管的 DeepSeek / Gemini / GPT 接口配置（不暴露给浏览器） |
+| `TYPESAFE_API_KEY` | 服务端托管的 Jev (TypeSafe AI) Key（不暴露给浏览器） |
+| `PROXY_URL` | 可选 HTTP/HTTPS 代理地址 |
+
 ## 本地开发
 
 ```bash

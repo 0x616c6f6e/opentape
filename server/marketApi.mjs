@@ -1,6 +1,18 @@
 import http from 'node:http';
 import https from 'node:https';
 import tls from 'node:tls';
+import {
+  checkLoginRateLimit,
+  clearFailedLogin,
+  clearSessionCookie,
+  getAuthenticatedUser,
+  getClientIp,
+  getServerKeyStatus,
+  isAuthEnabled,
+  recordFailedLogin,
+  setSessionCookie,
+  verifyCredentials,
+} from './auth.mjs';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -731,9 +743,69 @@ export async function handleApiRequest(req, res) {
   try {
     const parsed = new URL(req.url, 'http://127.0.0.1');
 
-    // Docker health check
+    // Docker health check (always public)
     if (parsed.pathname === '/api/health') {
       sendJson(200, { ok: true, uptime: Math.round(process.uptime()) });
+      return true;
+    }
+
+    // Auth status check (always public; never leaks serverKeys before login)
+    if (parsed.pathname === '/api/auth/status' && req.method === 'GET') {
+      const authEnabled = isAuthEnabled();
+      const user = getAuthenticatedUser(req);
+      const authenticated = Boolean(user);
+      sendJson(200, {
+        authEnabled,
+        authenticated,
+        username: authenticated ? user : null,
+        serverKeys: authenticated ? getServerKeyStatus() : null,
+      });
+      return true;
+    }
+
+    // Login endpoint
+    if (parsed.pathname === '/api/auth/login' && req.method === 'POST') {
+      const ip = getClientIp(req);
+      const limit = checkLoginRateLimit(ip);
+      if (limit.blocked) {
+        sendJson(429, {
+          error: `登录失败次数过多，请 ${limit.retryMinutes} 分钟后再试`,
+        });
+        return true;
+      }
+
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const username = typeof body.username === 'string' ? body.username : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+
+      if (!verifyCredentials(username, password)) {
+        recordFailedLogin(ip);
+        sendJson(401, { error: '用户名或密码错误' });
+        return true;
+      }
+
+      clearFailedLogin(ip);
+      const authedUser = username.trim() || 'admin';
+      setSessionCookie(req, res, authedUser);
+      sendJson(200, {
+        ok: true,
+        username: authedUser,
+        serverKeys: getServerKeyStatus(),
+      });
+      return true;
+    }
+
+    // Logout endpoint
+    if (parsed.pathname === '/api/auth/logout' && req.method === 'POST') {
+      clearSessionCookie(req, res);
+      sendJson(200, { ok: true });
+      return true;
+    }
+
+    // ---- Auth gate for ALL remaining /api/* endpoints ----
+    if (isAuthEnabled() && !getAuthenticatedUser(req)) {
+      sendJson(401, { error: '未登录或会话已过期，请重新登录' });
       return true;
     }
 
@@ -851,14 +923,16 @@ export async function handleApiRequest(req, res) {
     if (parsed.pathname === '/api/ai/chat' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
-      const baseUrl = String(body.baseUrl ?? '').trim().replace(/\/+$/, '');
-      const apiKey = String(body.apiKey ?? '').trim();
-      const model = String(body.model ?? '').trim();
+      const baseUrl = String(body.baseUrl || process.env.AI_BASE_URL || '')
+        .trim()
+        .replace(/\/+$/, '');
+      const apiKey = String(body.apiKey || process.env.AI_API_KEY || '').trim();
+      const model = String(body.model || process.env.AI_MODEL || '').trim();
       const messages = Array.isArray(body.messages) ? body.messages : [];
       const temperature = typeof body.temperature === 'number' ? body.temperature : 0.3;
 
       if (!baseUrl || !model || messages.length === 0) {
-        sendJson(400, { error: '请先在「设置 → AI 分析」中配置 API 地址、模型与 Key' });
+        sendJson(400, { error: '请先在「设置 → AI 分析」或服务端环境变量中配置 API 地址、模型与 Key' });
         return true;
       }
 

@@ -20,6 +20,7 @@ import {
 } from '../types/settings';
 import { testAIConnection } from '../services/aiAnalysisService';
 import { testJevConnection } from '../services/jevService';
+import { ServerKeyStatus } from '../services/authService';
 
 export type SettingsTab = 'appearance' | 'chart' | 'network' | 'ai';
 
@@ -27,6 +28,7 @@ interface SettingsModalProps {
   open: boolean;
   initialTab?: SettingsTab;
   settings: AppSettings;
+  serverKeys: ServerKeyStatus | null;
   onUpdate: (patch: Partial<AppSettings>) => void;
   onReset: () => void;
   onClose: () => void;
@@ -50,6 +52,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   initialTab = 'appearance',
   settings,
+  serverKeys,
   onUpdate,
   onReset,
   onClose,
@@ -423,16 +426,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="tv-setting-block">
-                  <div className="tv-setting-label">Finnhub 美股实时 WebSocket Key（可选）</div>
+                  <div className="tv-setting-label">
+                    Finnhub 美股实时 WebSocket / 新闻 Key（可选）
+                    {serverKeys?.finnhub && (
+                      <span className="tv-server-key-badge">✓ 服务端已托管</span>
+                    )}
+                  </div>
                   <div className="tv-setting-desc">
-                    配置免费的 finnhub.io Token 后，美股盘中将启用逐笔成交实时推送
+                    {serverKeys?.finnhub
+                      ? '服务端已配置 FINNHUB_API_KEY（新闻采集自动生效且不暴露给浏览器）；如需开启盘中 WebSocket 也可在此单独填写'
+                      : '配置免费的 finnhub.io Token 后，美股盘中将启用逐笔成交实时推送与个股新闻'}
                   </div>
                   <input
                     className="tv-input"
                     style={{ marginTop: 6 }}
+                    type="password"
                     value={settings.finnhubKey}
                     onChange={(e) => onUpdate({ finnhubKey: e.target.value })}
-                    placeholder="粘贴 Finnhub API Key（留空则使用定时轮询）"
+                    placeholder={
+                      serverKeys?.finnhub
+                        ? '已由服务端环境变量托管（留空即使用服务端 Key）'
+                        : '粘贴 Finnhub API Key（留空则使用定时轮询）'
+                    }
                   />
                 </div>
               </div>
@@ -453,14 +468,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
 
                   <div className="tv-setting-block">
-                    <div className="tv-setting-label">TypeSafe AI (Jev) API Key</div>
+                    <div className="tv-setting-label">
+                      TypeSafe AI (Jev) API Key
+                      {serverKeys?.jev && (
+                        <span className="tv-server-key-badge">✓ 服务端已托管</span>
+                      )}
+                    </div>
                     <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
                       <input
                         className="tv-input"
                         type="password"
                         value={settings.jevApiKey}
                         onChange={(e) => onUpdate({ jevApiKey: e.target.value })}
-                        placeholder="粘贴 TYPESAFE_API_KEY..."
+                        placeholder={
+                          serverKeys?.jev
+                            ? '已由服务端 TYPESAFE_API_KEY 托管（留空即可直接使用）'
+                            : '粘贴 TYPESAFE_API_KEY...'
+                        }
                       />
                       <button
                         className="tv-btn active"
@@ -567,14 +591,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="tv-setting-block">
-                  <div className="tv-setting-label">API Key</div>
+                  <div className="tv-setting-label">
+                    API Key
+                    {serverKeys?.ai && (
+                      <span className="tv-server-key-badge">✓ 服务端已托管</span>
+                    )}
+                  </div>
                   <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
                     <input
                       className="tv-input"
                       type="password"
                       value={settings.aiApiKey}
                       onChange={(e) => onUpdate({ aiApiKey: e.target.value })}
-                      placeholder={`粘贴 ${AI_PROVIDER_PRESETS[settings.aiProvider].name} API Key...`}
+                      placeholder={
+                        serverKeys?.ai
+                          ? '已由服务端 AI_API_KEY 托管（留空即使用服务端 Key，不暴露给浏览器）'
+                          : `粘贴 ${AI_PROVIDER_PRESETS[settings.aiProvider].name} API Key...`
+                      }
                     />
                     <button
                       className="tv-btn active"

@@ -2071,3 +2071,138 @@ body,
   background: var(--warn-bg);
   color: var(--warn);
 }
+
+/* Server-Managed Key Badge */
+.tv-server-key-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(38, 166, 154, 0.16);
+  color: #26a69a;
+}
+
+/* Login Screen */
+.tv-login-page {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at 20% 20%, rgba(41, 98, 255, 0.14), transparent 45%),
+    radial-gradient(circle at 80% 80%, rgba(38, 166, 154, 0.12), transparent 45%),
+    var(--bg-app);
+  padding: 20px;
+}
+
+.tv-login-card {
+  width: 400px;
+  max-width: 100%;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 28px 26px 24px;
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.tv-login-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.tv-login-title {
+  font-size: 19px;
+  font-weight: 800;
+  color: var(--text-bright);
+  letter-spacing: -0.02em;
+}
+
+.tv-login-sub {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+.tv-login-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tv-login-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.tv-login-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.tv-login-icon {
+  position: absolute;
+  left: 11px;
+  color: var(--text-secondary);
+  pointer-events: none;
+}
+
+.tv-login-input {
+  width: 100%;
+  height: 38px;
+  padding: 0 36px 0 34px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-bright);
+  font-size: 13.5px;
+  outline: none;
+}
+
+.tv-login-input:focus {
+  border-color: var(--accent);
+}
+
+.tv-login-eye {
+  position: absolute;
+  right: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px;
+}
+
+.tv-login-eye:hover {
+  color: var(--text-bright);
+}
+
+.tv-login-submit {
+  height: 40px;
+  font-size: 14px;
+  font-weight: 700;
+  border-radius: 6px;
+}
+
+.tv-login-foot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  padding-top: 4px;
+}

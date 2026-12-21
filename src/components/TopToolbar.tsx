@@ -3,6 +3,7 @@ import {
   BarChart2,
   Camera,
   ChevronDown,
+  LogOut,
   Maximize2,
   Moon,
   PanelRight,
@@ -40,12 +41,15 @@ interface TopToolbarProps {
   proxyEnabled: boolean;
   newsMonitoring: boolean;
   unreadNewsCount: number;
+  authEnabled: boolean;
+  authUsername: string | null;
   theme: ThemeMode;
   showWatchlist: boolean;
   onOpenSymbolSearch: () => void;
   onOpenSettings: (tab?: 'appearance' | 'chart' | 'network' | 'ai') => void;
   onOpenNewsMonitor: () => void;
   onOpenAIDesk: () => void;
+  onLogout: () => void;
   onTimeframeChange: (tf: Timeframe) => void;
   onChartTypeChange: (type: ChartType) => void;
   onToggleIndicator: (key: keyof IndicatorConfig) => void;
@@ -84,12 +88,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   proxyEnabled,
   newsMonitoring,
   unreadNewsCount,
+  authEnabled,
+  authUsername,
   theme,
   showWatchlist,
   onOpenSymbolSearch,
   onOpenSettings,
   onOpenNewsMonitor,
   onOpenAIDesk,
+  onLogout,
   onTimeframeChange,
   onChartTypeChange,
   onToggleIndicator,
@@ -128,9 +135,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   return (
     <header className="tv-topbar" ref={toolbarRef}>
       <div className="tv-topbar-group">
-        <div className="tv-brand" title="ChartPulse 统一实时看盘终端">
-          <div className="tv-brand-logo">CP</div>
-          <span>ChartPulse</span>
+        <div className="tv-brand" title="OpenTape 统一实时看盘终端">
+          <div className="tv-brand-logo">OT</div>
+          <span>OpenTape</span>
         </div>
 
         <div className="tv-divider-v" />
@@ -354,6 +361,16 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         >
           <PanelRight size={15} />
         </button>
+
+        {authEnabled && (
+          <button
+            className="tv-btn tv-btn-icon"
+            onClick={onLogout}
+            title={`退出登录 (${authUsername ?? 'admin'})`}
+          >
+            <LogOut size={15} />
+          </button>
+        )}
       </div>
     </header>
   );

@@ -44,6 +44,13 @@ import { SymbolSearchModal } from './components/SymbolSearchModal';
 import { SettingsModal, SettingsTab } from './components/SettingsModal';
 import { NewsMonitorPanel } from './components/NewsMonitorPanel';
 import { AIDeskModal } from './components/AIDeskModal';
+import { LoginScreen } from './components/LoginScreen';
+import {
+  AuthStatus,
+  fetchAuthStatus,
+  logoutAccount,
+  ServerKeyStatus,
+} from './services/authService';
 import {
   AINewsInsight,
   analyzeNewsWithAI,
@@ -65,7 +72,19 @@ import {
   sendDesktopNewsNotification,
 } from './services/newsMonitorService';
 
-export function App() {
+interface TradingTerminalProps {
+  authEnabled: boolean;
+  authUsername: string | null;
+  serverKeys: ServerKeyStatus | null;
+  onLogout: () => void;
+}
+
+function TradingTerminal({
+  authEnabled,
+  authUsername,
+  serverKeys,
+  onLogout,
+}: TradingTerminalProps) {
   const [activeItem, setActiveItem] = useState<{ symbol: string; market: MarketType }>({
     symbol: 'NVDA',
     market: 'us',
@@ -204,12 +223,14 @@ export function App() {
   }, []);
 
   const aiConfigured = Boolean(
-    settings.aiBaseUrl.trim() &&
-      settings.aiModel.trim() &&
-      (settings.aiApiKey.trim() || settings.aiProvider === 'custom')
+    (settings.aiBaseUrl.trim() || serverKeys?.aiBaseUrl) &&
+      (settings.aiModel.trim() || serverKeys?.aiModel) &&
+      (settings.aiApiKey.trim() || serverKeys?.ai || settings.aiProvider === 'custom')
   );
 
-  const jevConfigured = Boolean(settings.jevApiKey.trim() && settings.jevEndpoint.trim());
+  const jevConfigured = Boolean(
+    (settings.jevApiKey.trim() || serverKeys?.jev) && settings.jevEndpoint.trim()
+  );
 
   const handleJevScreenBatch = useCallback(
     async (items: NewsArticle[]) => {
@@ -837,12 +858,15 @@ export function App() {
         proxyEnabled={settings.proxyEnabled}
         newsMonitoring={newsConfig.enabled && newsConfig.intervalSeconds > 0}
         unreadNewsCount={unreadNewsCount}
+        authEnabled={authEnabled}
+        authUsername={authUsername}
         theme={settings.theme}
         showWatchlist={showWatchlist}
         onOpenSymbolSearch={() => setSearchOpen(true)}
         onOpenSettings={handleOpenSettings}
         onOpenNewsMonitor={handleOpenNewsMonitor}
         onOpenAIDesk={() => setAiDeskOpen(true)}
+        onLogout={onLogout}
         onTimeframeChange={setTimeframe}
         onChartTypeChange={setChartType}
         onToggleIndicator={handleToggleIndicator}
@@ -1006,6 +1030,7 @@ export function App() {
         open={settingsOpen}
         initialTab={settingsTab}
         settings={settings}
+        serverKeys={serverKeys}
         onUpdate={handleUpdateSettings}
         onReset={handleResetSettings}
         onClose={() => setSettingsOpen(false)}
@@ -1020,6 +1045,7 @@ export function App() {
         ticker={tickers[symbol]}
         newsArticles={newsArticles}
         settings={settings}
+        serverKeys={serverKeys}
         onClose={() => setAiDeskOpen(false)}
         onOpenAISettings={() => {
           setAiDeskOpen(false);
@@ -1027,6 +1053,70 @@ export function App() {
         }}
       />
     </div>
+  );
+}
+
+export function App() {
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+
+  useEffect(() => {
+    const initial = loadSettings();
+    document.documentElement.setAttribute('data-theme', initial.theme);
+    document.documentElement.setAttribute('data-color-scheme', initial.colorScheme);
+    fetchAuthStatus()
+      .then(setAuth)
+      .catch(() =>
+        setAuth({
+          authEnabled: false,
+          authenticated: true,
+          username: null,
+          serverKeys: null,
+        })
+      );
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    await logoutAccount();
+    setAuth((prev) =>
+      prev
+        ? { ...prev, authenticated: false, username: null, serverKeys: null }
+        : { authEnabled: true, authenticated: false, username: null, serverKeys: null }
+    );
+  }, []);
+
+  if (!auth) {
+    return (
+      <div className="tv-login-page">
+        <div className="tv-loading-badge" style={{ position: 'static', transform: 'none' }}>
+          <span className="tv-spinner" />
+          <span>正在验证访问权限...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (auth.authEnabled && !auth.authenticated) {
+    return (
+      <LoginScreen
+        onSuccess={(username, serverKeys) =>
+          setAuth({
+            authEnabled: true,
+            authenticated: true,
+            username,
+            serverKeys,
+          })
+        }
+      />
+    );
+  }
+
+  return (
+    <TradingTerminal
+      authEnabled={auth.authEnabled}
+      authUsername={auth.username}
+      serverKeys={auth.serverKeys}
+      onLogout={handleLogout}
+    />
   );
 }
 

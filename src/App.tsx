@@ -431,7 +431,10 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
 
       pushedWebhookIdsRef.current.add(dedupeKey);
       try {
-        const res = await sendWebhookSignal(signal, { format: settings.webhookFormat });
+        const res = await sendWebhookSignal(signal, {
+          format: settings.webhookFormat,
+          channel: settings.webhookChannel,
+        });
         showQuickToast(
           `📡 已自动推送信号到 Webhook · ${signal.symbol}`,
           `${res.format} (${res.ms}ms)`,
@@ -449,6 +452,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
       }
     },
     [
+      settings.webhookChannel,
       settings.webhookEnabled,
       settings.webhookFormat,
       settings.webhookMinImpact,
@@ -484,7 +488,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
             model: insight.provider ? `${insight.provider}·${insight.model}` : insight.model,
             url: article.url,
           },
-          { format: settings.webhookFormat }
+          { format: settings.webhookFormat, channel: settings.webhookChannel }
         );
         showQuickToast(
           `📡 已推送 ${article.symbol} 信号到 Webhook`,
@@ -501,7 +505,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         );
       }
     },
-    [handleOpenSettings, settings.webhookFormat, showQuickToast, webhookConfigured]
+    [handleOpenSettings, settings.webhookChannel, settings.webhookFormat, showQuickToast, webhookConfigured]
   );
 
   const handleAnalyzeNews = useCallback(

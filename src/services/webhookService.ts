@@ -27,6 +27,7 @@ export interface WebhookSendResult {
 
 export const WEBHOOK_FORMAT_LABELS: Record<WebhookFormat, string> = {
   auto: '智能自动识别 URL',
+  serverchan: 'Server酱 (微信 / 方糖)',
   feishu: '飞书 / Lark 卡片',
   dingtalk: '钉钉机器人',
   wecom: '企业微信机器人',
@@ -38,7 +39,7 @@ export const WEBHOOK_FORMAT_LABELS: Record<WebhookFormat, string> = {
 
 export async function sendWebhookSignal(
   signal: WebhookSignalPayload,
-  options?: { format?: WebhookFormat; webhookUrl?: string }
+  options?: { format?: WebhookFormat; webhookUrl?: string; channel?: string }
 ): Promise<WebhookSendResult> {
   const res = await fetch('/api/webhook/send', {
     method: 'POST',
@@ -48,6 +49,7 @@ export async function sendWebhookSignal(
       signal,
       format: options?.format ?? 'auto',
       webhookUrl: options?.webhookUrl ?? '',
+      channel: options?.channel,
     }),
   });
   const data = await res.json().catch(() => ({}));
@@ -60,6 +62,7 @@ export async function sendWebhookSignal(
 export async function testWebhookConnection(options?: {
   format?: WebhookFormat;
   webhookUrl?: string;
+  channel?: string;
 }): Promise<WebhookSendResult> {
   const res = await fetch('/api/webhook/test', {
     method: 'POST',
@@ -68,6 +71,7 @@ export async function testWebhookConnection(options?: {
     body: JSON.stringify({
       format: options?.format ?? 'auto',
       webhookUrl: options?.webhookUrl ?? '',
+      channel: options?.channel,
     }),
   });
   const data = await res.json().catch(() => ({}));

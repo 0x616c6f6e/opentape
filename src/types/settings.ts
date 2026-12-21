@@ -8,6 +8,7 @@ export type AITier = 'L1' | 'L2' | 'L3' | 'L4';
 export type AIModuleId = AITier | 'translator';
 export type WebhookFormat =
   | 'auto'
+  | 'serverchan'
   | 'feishu'
   | 'dingtalk'
   | 'wecom'
@@ -266,6 +267,7 @@ export interface AppSettings {
   // Webhook Signal Push config (URL stored encrypted in server vault, never localStorage)
   webhookEnabled: boolean;
   webhookFormat: WebhookFormat;
+  webhookChannel: string; // Optional ServerChan channel (e.g. "9")
   webhookMinImpact: number; // 1-10
   webhookSentimentFilter: WebhookSentimentFilter;
   webhookPushOnAINews: boolean;
@@ -307,6 +309,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   jevHighImpactOnlyAlert: false,
   webhookEnabled: false,
   webhookFormat: 'auto',
+  webhookChannel: '',
   webhookMinImpact: 7,
   webhookSentimentFilter: 'directional',
   webhookPushOnAINews: true,

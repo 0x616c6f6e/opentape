@@ -177,6 +177,7 @@ function defaultVaultRecord(user) {
       jevHighImpactOnlyAlert: false,
       webhookEnabled: false,
       webhookFormat: 'auto',
+      webhookChannel: '',
       webhookMinImpact: 7,
       webhookSentimentFilter: 'directional',
       webhookPushOnAINews: true,

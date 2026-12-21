@@ -1475,6 +1475,9 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
       const body = JSON.parse(rawBody || '{}');
       const webhookUrl = String(body.webhookUrl || vault.secrets.webhookUrl || '').trim();
       const formatPref = String(body.format || vault.preferences.webhookFormat || 'auto').trim();
+      const explicitChannel = String(
+        body.channel !== undefined ? body.channel : vault.preferences.webhookChannel || ''
+      ).trim();
 
       if (!webhookUrl) {
         sendJson(400, { error: '请先在「设置 → 信号推送」中保存 Webhook URL' });
@@ -1516,6 +1519,7 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
       const detectFormat = (urlStr, pref) => {
         if (pref && pref !== 'auto') return pref;
         const lower = urlStr.toLowerCase();
+        if (lower.includes('sctapi.ftqq.com') || lower.includes('.ft07.com') || /\.send(\?|$)/i.test(lower)) return 'serverchan';
         if (lower.includes('open.feishu.cn') || lower.includes('open.larksuite.com')) return 'feishu';
         if (lower.includes('oapi.dingtalk.com')) return 'dingtalk';
         if (lower.includes('qyapi.weixin.qq.com')) return 'wecom';
@@ -1555,8 +1559,29 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
 
       let targetUrl = webhookUrl;
       let payload;
+      let formBody = null;
 
-      if (resolvedFormat === 'feishu') {
+      if (resolvedFormat === 'serverchan') {
+        const channelVal = explicitChannel || parsedUrl.searchParams.get('channel') || '';
+        targetUrl = `${parsedUrl.origin}${parsedUrl.pathname}`;
+        const mdDesp = detailLines
+          .map((l) => {
+            if (l.startsWith('链接：')) {
+              const u = l.slice(3).trim();
+              return `[查看原文 / 打开终端](${u})`;
+            }
+            const colon = l.indexOf('：');
+            return colon > 0 ? `**${l.slice(0, colon + 1)}**${l.slice(colon + 1)}` : l;
+          })
+          .join('\n\n');
+        const form = new URLSearchParams();
+        form.set('title', headerTitle.slice(0, 64));
+        form.set('desp', mdDesp || headerTitle);
+        if (channelVal) {
+          form.set('channel', channelVal);
+        }
+        formBody = form.toString();
+      } else if (resolvedFormat === 'feishu') {
         const template =
           signal.sentiment === 'bullish'
             ? 'green'
@@ -1671,15 +1696,24 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
       }
 
       const t0 = Date.now();
-      const upstream = await safePostJson(
-        targetUrl,
-        payload,
-        {},
-        { proxyCfg: userProxy, timeoutMs: 12000 }
-      );
+      const upstream =
+        formBody !== null
+          ? await safePostBody(
+              targetUrl,
+              formBody,
+              'application/x-www-form-urlencoded',
+              {},
+              { proxyCfg: userProxy, timeoutMs: 12000 }
+            )
+          : await safePostJson(
+              targetUrl,
+              payload,
+              {},
+              { proxyCfg: userProxy, timeoutMs: 12000 }
+            );
       const ms = Date.now() - t0;
 
-      // Also check Feishu / DingTalk / WeCom / Telegram logical error codes inside HTTP 200 JSON
+      // Also check Feishu / DingTalk / WeCom / Telegram / ServerChan logical error codes inside HTTP 200 JSON
       let respJson = null;
       try {
         respJson = JSON.parse(upstream.text || '{}');
@@ -1690,6 +1724,9 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
       const logicalErr =
         (respJson && typeof respJson.code === 'number' && respJson.code !== 0 && respJson.code !== 200
           ? respJson.msg || respJson.message || `code ${respJson.code}`
+          : null) ||
+        (respJson && respJson.data && typeof respJson.data.errno === 'number' && respJson.data.errno !== 0
+          ? respJson.data.error || `errno ${respJson.data.errno}`
           : null) ||
         (respJson && typeof respJson.errcode === 'number' && respJson.errcode !== 0
           ? respJson.errmsg || `errcode ${respJson.errcode}`

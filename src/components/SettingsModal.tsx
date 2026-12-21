@@ -449,6 +449,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const res = await testWebhookConnection({
         format: settings.webhookFormat,
         webhookUrl: drafts.webhookUrl.trim(),
+        channel: settings.webhookChannel,
       });
       setWebhookTestMsg({
         ok: true,
@@ -1541,7 +1542,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     )}
                   </div>
                   <div className="tv-setting-desc">
-                    支持直接粘贴飞书、钉钉、企业微信、Discord、Bark 或 Telegram (`https://api.telegram.org/botTOKEN/sendMessage?chat_id=ID`) 地址
+                    支持直接粘贴 Server酱 (`https://sctapi.ftqq.com/SCTxxx.send`)、飞书、钉钉、企业微信、Discord、Bark 或 Telegram 地址
                   </div>
                   <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                     <input
@@ -1615,6 +1616,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ))}
                   </select>
                 </div>
+
+                {(settings.webhookFormat === 'auto' || settings.webhookFormat === 'serverchan') && (
+                  <div className="tv-setting-block">
+                    <div className="tv-setting-label">
+                      Server酱通道参数 `channel`（可选）
+                    </div>
+                    <div className="tv-setting-desc">
+                      仅在使用 Server酱（`sctapi.ftqq.com`）时生效，留空使用账号默认通道，或指定如 `9`（方糖服务号）
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, marginTop: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <input
+                        className="tv-input"
+                        style={{ maxWidth: 160, height: 30 }}
+                        value={settings.webhookChannel}
+                        onChange={(e) => onUpdate({ webhookChannel: e.target.value })}
+                        placeholder="如 9（留空走默认）"
+                      />
+                      {[
+                        { label: '9 · 方糖服务号', val: '9' },
+                        { label: '18 · 企微应用', val: '18' },
+                        { label: '66 · 企微群机器人', val: '66' },
+                        { label: '清空', val: '' },
+                      ].map((ch) => (
+                        <button
+                          key={ch.label}
+                          className={`tv-preset-chip ${
+                            settings.webhookChannel === ch.val && ch.val !== '' ? 'active' : ''
+                          }`}
+                          onClick={() => onUpdate({ webhookChannel: ch.val })}
+                        >
+                          {ch.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <div className="tv-setting-row">
                   <div>

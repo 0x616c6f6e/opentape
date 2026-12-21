@@ -1,0 +1,1029 @@
+import http from 'node:http';
+import https from 'node:https';
+import tls from 'node:tls';
+
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const initialEnvProxy = (
+  process.env.PROXY_URL ||
+  process.env.HTTPS_PROXY ||
+  process.env.HTTP_PROXY ||
+  ''
+).trim();
+
+let currentProxy = {
+  enabled: Boolean(initialEnvProxy),
+  url: initialEnvProxy,
+};
+
+function fetchThroughHttpProxy(
+  targetUrl,
+  proxyUrl,
+  headers = {},
+  timeoutMs = 8000,
+  method = 'GET',
+  body = undefined
+) {
+  return new Promise((resolve, reject) => {
+    let target;
+    let proxy;
+    try {
+      target = new URL(targetUrl);
+      proxy = new URL(proxyUrl);
+    } catch {
+      return reject(new Error('代理地址格式无效，请使用如 http://127.0.0.1:7890'));
+    }
+
+    const proxyHost = proxy.hostname;
+    const proxyPort = Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80);
+    const proxyAuth =
+      proxy.username || proxy.password
+        ? `Basic ${Buffer.from(
+            `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`
+          ).toString('base64')}`
+        : undefined;
+
+    let settled = false;
+    const done = (err, res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(res);
+    };
+
+    const timer = setTimeout(() => {
+      done(new Error(`代理请求超时 (${timeoutMs}ms)`));
+    }, timeoutMs);
+
+    const bodyBuf = body ? Buffer.from(body, 'utf8') : undefined;
+
+    if (target.protocol === 'http:') {
+      const reqHeaders = {
+        Host: target.host,
+        'User-Agent': BROWSER_UA,
+        ...headers,
+      };
+      if (bodyBuf) reqHeaders['Content-Length'] = String(bodyBuf.length);
+      if (proxyAuth) reqHeaders['Proxy-Authorization'] = proxyAuth;
+
+      const req = http.request(
+        {
+          host: proxyHost,
+          port: proxyPort,
+          method,
+          path: target.href,
+          headers: reqHeaders,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () =>
+            done(null, {
+              status: res.statusCode ?? 500,
+              text: Buffer.concat(chunks).toString('utf8'),
+            })
+          );
+        }
+      );
+      req.on('error', (err) => done(new Error(`代理连接失败: ${err.message}`)));
+      if (bodyBuf) req.write(bodyBuf);
+      req.end();
+      return;
+    }
+
+    // HTTPS target via HTTP CONNECT tunnel
+    const targetPort = Number(target.port) || 443;
+    const connectHeaders = {
+      Host: `${target.hostname}:${targetPort}`,
+    };
+    if (proxyAuth) connectHeaders['Proxy-Authorization'] = proxyAuth;
+
+    const connectReq = http.request({
+      host: proxyHost,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${target.hostname}:${targetPort}`,
+      headers: connectHeaders,
+    });
+
+    connectReq.on('connect', (connectRes, socket) => {
+      if (connectRes.statusCode !== 200) {
+        socket.destroy();
+        return done(new Error(`代理 CONNECT 失败: HTTP ${connectRes.statusCode}`));
+      }
+
+      const tlsSocket = tls.connect({
+        socket,
+        servername: target.hostname,
+      });
+
+      const reqHeaders = {
+        Host: target.host,
+        'User-Agent': BROWSER_UA,
+        Connection: 'close',
+        ...headers,
+      };
+      if (bodyBuf) reqHeaders['Content-Length'] = String(bodyBuf.length);
+
+      const req = https.request(
+        {
+          hostname: target.hostname,
+          port: targetPort,
+          path: `${target.pathname}${target.search}`,
+          method,
+          createConnection: () => tlsSocket,
+          headers: reqHeaders,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () =>
+            done(null, {
+              status: res.statusCode ?? 500,
+              text: Buffer.concat(chunks).toString('utf8'),
+            })
+          );
+        }
+      );
+      req.on('error', (err) => done(new Error(`代理隧道请求失败: ${err.message}`)));
+      if (bodyBuf) req.write(bodyBuf);
+      req.end();
+    });
+
+    connectReq.on('error', (err) => done(new Error(`无法连接到代理服务器: ${err.message}`)));
+    connectReq.end();
+  });
+}
+
+async function safePostJson(url, payload, headers = {}, timeoutMs = 45000) {
+  const body = JSON.stringify(payload);
+  const reqHeaders = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    ...headers,
+  };
+
+  if (currentProxy.enabled && currentProxy.url.trim()) {
+    return fetchThroughHttpProxy(url, currentProxy.url.trim(), reqHeaders, timeoutMs, 'POST', body);
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        ...reqHeaders,
+      },
+      body,
+      signal: controller.signal,
+    });
+    return { status: res.status, text: await res.text() };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function safeFetchText(url, headers = {}, options = {}) {
+  const { retries = 1, proxyOverride, timeoutMs = 8000 } = options;
+  const proxyCfg = proxyOverride ?? currentProxy;
+
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      if (proxyCfg.enabled && proxyCfg.url.trim()) {
+        const res = await fetchThroughHttpProxy(url, proxyCfg.url.trim(), headers, timeoutMs);
+        if (res.status < 200 || res.status >= 300) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return res.text;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, {
+          headers: {
+            'User-Agent': BROWSER_UA,
+            ...headers,
+          },
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return await res.text();
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr ?? new Error('Upstream request failed');
+}
+
+function readRequestBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function parseSinaJsonp(text) {
+  const start = text.indexOf('([');
+  const end = text.lastIndexOf('])');
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error('Unexpected Sina JSONP format');
+  }
+  return JSON.parse(text.slice(start + 1, end + 1));
+}
+
+const nyFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+function nyWallClockToUnix(y, m, d, hh, mm, ss) {
+  const guessMs = Date.UTC(y, m - 1, d, hh + 5, mm, ss);
+  const parts = nyFormatter.formatToParts(new Date(guessMs));
+  const get = (type) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const nyHour = get('hour') === 24 ? 0 : get('hour');
+  const observedMs = Date.UTC(
+    get('year'),
+    get('month') - 1,
+    get('day'),
+    nyHour,
+    get('minute'),
+    get('second')
+  );
+  const targetMs = Date.UTC(y, m - 1, d, hh, mm, ss);
+  return Math.floor((guessMs + (targetMs - observedMs)) / 1000);
+}
+
+function parseSinaDateToUnix(str) {
+  const [datePart, timePart] = str.trim().split(' ');
+  const [y, m, d] = datePart.split('-').map(Number);
+  if (!timePart) {
+    return Math.floor(Date.UTC(y, m - 1, d) / 1000);
+  }
+  const [hh, mm, ss = 0] = timePart.split(':').map(Number);
+  return nyWallClockToUnix(y, m, d, hh, mm, ss);
+}
+
+function sanitizeCandles(list) {
+  const map = new Map();
+  for (const c of list) {
+    if (
+      !Number.isFinite(c.time) ||
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close)
+    ) {
+      continue;
+    }
+    map.set(c.time, c);
+  }
+  return Array.from(map.values()).sort((a, b) => a.time - b.time);
+}
+
+function aggregateByBucket(list, bucketSec) {
+  const buckets = new Map();
+  for (const c of list) {
+    const b = Math.floor(c.time / bucketSec) * bucketSec;
+    const prev = buckets.get(b);
+    if (!prev) {
+      buckets.set(b, { ...c, time: b });
+    } else {
+      prev.high = Math.max(prev.high, c.high);
+      prev.low = Math.min(prev.low, c.low);
+      prev.close = c.close;
+      prev.volume += c.volume;
+    }
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
+}
+
+function aggregateWeekly(daily) {
+  const buckets = new Map();
+  for (const c of daily) {
+    const dt = new Date(c.time * 1000);
+    const day = dt.getUTCDay();
+    const diffToMon = (day + 6) % 7;
+    const mondayUtc =
+      Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() - diffToMon) / 1000;
+    const prev = buckets.get(mondayUtc);
+    if (!prev) {
+      buckets.set(mondayUtc, { ...c, time: mondayUtc });
+    } else {
+      prev.high = Math.max(prev.high, c.high);
+      prev.low = Math.min(prev.low, c.low);
+      prev.close = c.close;
+      prev.volume += c.volume;
+    }
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
+}
+
+async function fetchSinaUSKlines(symbol, tf) {
+  const clean = symbol.toUpperCase().replace(/-/g, '.');
+  let url;
+  if (tf === '1d' || tf === '1w') {
+    url = `https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/cb/US_MinKService.getDailyK?symbol=${encodeURIComponent(
+      clean
+    )}`;
+  } else {
+    const sinaType = tf === '1m' ? 1 : tf === '5m' ? 5 : tf === '15m' ? 15 : 60;
+    url = `https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/cb/US_MinKService.getMinK?symbol=${encodeURIComponent(
+      clean
+    )}&type=${sinaType}&___qn=3`;
+  }
+
+  const text = await safeFetchText(url, { Referer: 'https://finance.sina.com.cn/' });
+  const rows = parseSinaJsonp(text);
+  let candles = sanitizeCandles(
+    rows.map((r) => ({
+      time: parseSinaDateToUnix(r.d),
+      open: parseFloat(r.o),
+      high: parseFloat(r.h),
+      low: parseFloat(r.l),
+      close: parseFloat(r.c),
+      volume: parseFloat(r.v) || 0,
+    }))
+  );
+
+  if (tf === '4h') {
+    candles = aggregateByBucket(candles, 14400);
+  } else if (tf === '1w') {
+    candles = aggregateWeekly(candles);
+  }
+
+  if (candles.length > 500) {
+    candles = candles.slice(-500);
+  }
+  if (candles.length === 0) {
+    throw new Error(`新浪美股未找到 ${symbol} 的 K 线数据`);
+  }
+  return candles;
+}
+
+async function fetchTencentQuotes(symbols) {
+  const queryList = symbols.map((s) => `us${s.toUpperCase().replace(/-/g, '.')}`).join(',');
+  const url = `https://qt.gtimg.cn/q=${encodeURIComponent(queryList)}`;
+  const text = await safeFetchText(url, { Referer: 'https://gu.qq.com/' });
+
+  const tickers = {};
+  for (const line of text.split('\n')) {
+    const m = line.match(/v_us([A-Za-z0-9._-]+)="([^"]+)"/);
+    if (!m) continue;
+    const sym = m[1].toUpperCase();
+    const f = m[2].split('~');
+    const price = parseFloat(f[3]);
+    if (!Number.isFinite(price) || price <= 0) continue;
+    tickers[sym] = {
+      symbol: sym,
+      price,
+      change24h: parseFloat(f[31]) || 0,
+      changePercent24h: parseFloat(f[32]) || 0,
+      high24h: parseFloat(f[33]) || price,
+      low24h: parseFloat(f[34]) || price,
+      volume24h: parseFloat(f[36]) || 0,
+      quoteVolume24h: parseFloat(f[37]) || 0,
+      txCode: f[2],
+    };
+  }
+  return tickers;
+}
+
+async function fetchTencentDailyOrWeeklyKlines(symbol, tf) {
+  const quotes = await fetchTencentQuotes([symbol]);
+  const txCode = quotes[symbol.toUpperCase()]?.txCode ?? `${symbol.toUpperCase()}.OQ`;
+  const kind = tf === '1w' ? 'week' : 'day';
+  const param = `us${txCode},${kind},,,400,qfq`;
+  const url = `https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get?param=${encodeURIComponent(param)}`;
+  const text = await safeFetchText(url, { Referer: 'https://gu.qq.com/' });
+  const json = JSON.parse(text);
+  const node = json?.data?.[`us${txCode}`];
+  const rows = node?.[`qfq${kind}`] ?? node?.[kind] ?? [];
+  const candles = sanitizeCandles(
+    rows.map((r) => ({
+      time: parseSinaDateToUnix(r[0]),
+      open: parseFloat(r[1]),
+      close: parseFloat(r[2]),
+      high: parseFloat(r[3]),
+      low: parseFloat(r[4]),
+      volume: parseFloat(r[5]) || 0,
+    }))
+  );
+  if (candles.length === 0) throw new Error(`腾讯美股未找到 ${symbol} 数据`);
+  return candles;
+}
+
+async function fetchYahooUSKlines(symbol, tf) {
+  const map = {
+    '1m': { interval: '1m', range: '5d' },
+    '5m': { interval: '5m', range: '1mo' },
+    '15m': { interval: '15m', range: '1mo' },
+    '1h': { interval: '60m', range: '3mo' },
+    '4h': { interval: '60m', range: '6mo', agg4h: true },
+    '1d': { interval: '1d', range: '2y' },
+    '1w': { interval: '1wk', range: '5y' },
+  };
+  const cfg = map[tf] ?? map['15m'];
+  const url = `https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+    symbol
+  )}?interval=${cfg.interval}&range=${cfg.range}&includePrePost=false`;
+
+  const text = await safeFetchText(url, { Accept: 'application/json' }, { retries: 0 });
+  const json = JSON.parse(text);
+  const result = json?.chart?.result?.[0];
+  const timestamps = result?.timestamp ?? [];
+  const quote = result?.indicators?.quote?.[0];
+  if (!quote || timestamps.length === 0) throw new Error('Yahoo 返回空数据');
+
+  const raw = [];
+  for (let i = 0; i < timestamps.length; i++) {
+    const o = quote.open?.[i];
+    const h = quote.high?.[i];
+    const l = quote.low?.[i];
+    const c = quote.close?.[i];
+    if (o == null || h == null || l == null || c == null) continue;
+    raw.push({
+      time: Math.floor(timestamps[i]),
+      open: Number(o),
+      high: Number(h),
+      low: Number(l),
+      close: Number(c),
+      volume: Number(quote.volume?.[i]) || 0,
+    });
+  }
+  let candles = sanitizeCandles(raw);
+  if (cfg.agg4h) candles = aggregateByBucket(candles, 14400);
+  if (candles.length === 0) throw new Error('Yahoo 无有效 K 线');
+  return candles;
+}
+
+const BINANCE_REST_BASES = [
+  'https://data-api.binance.vision/api/v3',
+  'https://api.binance.com/api/v3',
+];
+
+const SYMBOL_ALIASES = {
+  NVDA: ['nvda', 'nvidia', '英伟达'],
+  AAPL: ['aapl', 'apple', '苹果'],
+  MSFT: ['msft', 'microsoft', '微软'],
+  TSLA: ['tsla', 'tesla', '特斯拉'],
+  AMZN: ['amzn', 'amazon', '亚马逊'],
+  GOOGL: ['googl', 'google', 'alphabet', '谷歌'],
+  META: ['meta', 'facebook', '扎克伯格'],
+  AMD: ['amd', '超威'],
+  SPY: ['spy', 's&p 500', '标普', '美股大盘'],
+  QQQ: ['qqq', 'nasdaq', '纳指', '纳斯达克'],
+  BABA: ['baba', 'alibaba', '阿里巴巴', '阿里'],
+  COIN: ['coinbase', 'coin'],
+  PLTR: ['pltr', 'palantir'],
+  BTCUSDT: ['btc', 'bitcoin', '比特币'],
+  ETHUSDT: ['eth', 'ethereum', '以太坊'],
+  SOLUSDT: ['sol', 'solana'],
+  BNBUSDT: ['bnb', 'binance', '币安'],
+  XRPUSDT: ['xrp', 'ripple', '瑞波'],
+  DOGEUSDT: ['doge', 'dogecoin', '狗狗币'],
+  ADAUSDT: ['ada', 'cardano'],
+  AVAXUSDT: ['avax', 'avalanche'],
+  LINKUSDT: ['chainlink', 'link'],
+  SUIUSDT: ['sui'],
+};
+
+function getTargetAliases(target) {
+  const upper = target.symbol.toUpperCase();
+  if (SYMBOL_ALIASES[upper]) return SYMBOL_ALIASES[upper];
+  if (target.market === 'crypto') {
+    return [upper.replace(/USDT$/, '').toLowerCase()];
+  }
+  return [upper.toLowerCase()];
+}
+
+function matchesAliases(text, aliases) {
+  const lower = text.toLowerCase();
+  for (const alias of aliases) {
+    if (!alias) continue;
+    if (/^[a-z0-9]{1,4}$/.test(alias)) {
+      const re = new RegExp(`(^|[^a-z0-9])${alias}([^a-z0-9]|$)`, 'i');
+      if (re.test(lower)) return true;
+    } else if (lower.includes(alias)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function collectTargetNews(targets, finnhubKey, includeCnMacro) {
+  const collected = [];
+  const usedSources = new Set();
+  const key = (finnhubKey || process.env.FINNHUB_API_KEY || '').trim();
+
+  const usTargets = targets.filter((t) => t.market === 'us').slice(0, 8);
+  const cryptoTargets = targets.filter((t) => t.market === 'crypto');
+
+  const nowMs = Date.now();
+  const toDate = new Date(nowMs).toISOString().slice(0, 10);
+  const fromDate = new Date(nowMs - 5 * 86400000).toISOString().slice(0, 10);
+
+  const tasks = [];
+
+  if (key && usTargets.length > 0) {
+    for (const t of usTargets) {
+      tasks.push(
+        (async () => {
+          try {
+            const url = `https://finnhub.io/api/v1/company-news?symbol=${encodeURIComponent(
+              t.symbol
+            )}&from=${fromDate}&to=${toDate}&token=${encodeURIComponent(key)}`;
+            const text = await safeFetchText(
+              url,
+              { Accept: 'application/json' },
+              { retries: 0, timeoutMs: 7000 }
+            );
+            const arr = JSON.parse(text);
+            if (!Array.isArray(arr)) return;
+            usedSources.add('Finnhub 美股快讯');
+            for (const item of arr.slice(0, 20)) {
+              if (!item.headline || !item.url) continue;
+              collected.push({
+                id: `fh_us_${t.symbol}_${item.id ?? item.url}`,
+                symbol: t.symbol,
+                market: 'us',
+                title: item.headline.trim(),
+                summary: (item.summary ?? '').trim(),
+                source: item.source || 'Finnhub',
+                url: item.url,
+                publishedAt: Number(item.datetime) || Math.floor(nowMs / 1000),
+                lang: 'en',
+              });
+            }
+          } catch {
+            // Isolate individual target errors
+          }
+        })()
+      );
+    }
+  }
+
+  if (key && cryptoTargets.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const url = `https://finnhub.io/api/v1/news?category=crypto&token=${encodeURIComponent(key)}`;
+          const text = await safeFetchText(
+            url,
+            { Accept: 'application/json' },
+            { retries: 0, timeoutMs: 7000 }
+          );
+          const arr = JSON.parse(text);
+          if (!Array.isArray(arr)) return;
+          usedSources.add('Finnhub 加密快讯');
+          for (const item of arr.slice(0, 80)) {
+            if (!item.headline || !item.url) continue;
+            const hay = `${item.headline} ${item.summary ?? ''}`;
+            for (const ct of cryptoTargets) {
+              if (matchesAliases(hay, getTargetAliases(ct))) {
+                collected.push({
+                  id: `fh_cr_${ct.symbol}_${item.id ?? item.url}`,
+                  symbol: ct.symbol,
+                  market: 'crypto',
+                  title: item.headline.trim(),
+                  summary: (item.summary ?? '').trim(),
+                  source: item.source || 'Crypto News',
+                  url: item.url,
+                  publishedAt: Number(item.datetime) || Math.floor(nowMs / 1000),
+                  lang: 'en',
+                });
+                break;
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
+      })()
+    );
+  }
+
+  tasks.push(
+    (async () => {
+      try {
+        const url = 'https://feed.mix.sina.com.cn/api/roll/get?pageid=153&lid=2516&k=&num=50&page=1';
+        const text = await safeFetchText(
+          url,
+          { Referer: 'https://finance.sina.com.cn/' },
+          { retries: 0, timeoutMs: 7000 }
+        );
+        const json = JSON.parse(text);
+        const list = json?.result?.data ?? [];
+        if (!Array.isArray(list)) return;
+        usedSources.add('新浪美股中文快讯');
+
+        for (const row of list) {
+          if (!row.title || !row.url) continue;
+          const hay = `${row.title} ${row.intro ?? ''}`;
+          let matched = null;
+          for (const t of targets) {
+            if (matchesAliases(hay, getTargetAliases(t))) {
+              matched = t;
+              break;
+            }
+          }
+          if (matched) {
+            collected.push({
+              id: `sina_${matched.symbol}_${row.docid ?? row.url}`,
+              symbol: matched.symbol,
+              market: matched.market,
+              title: row.title.trim(),
+              summary: (row.intro ?? '').trim(),
+              source: row.media_name || '新浪财经',
+              url: row.url,
+              publishedAt: Number(row.ctime) || Math.floor(nowMs / 1000),
+              lang: 'zh',
+            });
+          } else if (includeCnMacro) {
+            collected.push({
+              id: `sina_macro_${row.docid ?? row.url}`,
+              symbol: 'MARKET',
+              market: 'us',
+              title: row.title.trim(),
+              summary: (row.intro ?? '').trim(),
+              source: row.media_name || '新浪美股',
+              url: row.url,
+              publishedAt: Number(row.ctime) || Math.floor(nowMs / 1000),
+              lang: 'zh',
+            });
+          }
+        }
+      } catch {
+        // ignore
+      }
+    })()
+  );
+
+  await Promise.all(tasks);
+
+  const seen = new Set();
+  const deduped = [];
+  for (const item of collected.sort((a, b) => b.publishedAt - a.publishedAt)) {
+    const keyStr = `${item.url}|${item.title.toLowerCase().slice(0, 60)}`;
+    if (seen.has(keyStr)) continue;
+    seen.add(keyStr);
+    deduped.push(item);
+    if (deduped.length >= 100) break;
+  }
+
+  return {
+    items: deduped,
+    sources: Array.from(usedSources),
+    fetchedAt: Math.floor(Date.now() / 1000),
+  };
+}
+
+async function fetchBinanceViaServer(pathAndQuery) {
+  let lastErr;
+  for (const base of BINANCE_REST_BASES) {
+    try {
+      return await safeFetchText(
+        `${base}${pathAndQuery}`,
+        { Accept: 'application/json' },
+        { retries: 0 }
+      );
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr ?? new Error('Binance REST 请求失败');
+}
+
+/**
+ * Shared Node HTTP request handler for all `/api/*` endpoints.
+ * Used by both Vite dev server and the production Docker Node server.
+ */
+export async function handleApiRequest(req, res) {
+  if (!req.url?.startsWith('/api/')) {
+    return false;
+  }
+
+  const sendJson = (status, body) => {
+    res.statusCode = status;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(JSON.stringify(body));
+  };
+
+  try {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+
+    // Docker health check
+    if (parsed.pathname === '/api/health') {
+      sendJson(200, { ok: true, uptime: Math.round(process.uptime()) });
+      return true;
+    }
+
+    // Proxy settings sync
+    if (parsed.pathname === '/api/settings/proxy') {
+      if (req.method === 'POST') {
+        const rawBody = await readRequestBody(req);
+        const body = JSON.parse(rawBody || '{}');
+        currentProxy = {
+          enabled: Boolean(body.enabled),
+          url: typeof body.url === 'string' ? body.url.trim() : '',
+        };
+        sendJson(200, { ok: true, proxy: currentProxy });
+        return true;
+      }
+      sendJson(200, { proxy: currentProxy });
+      return true;
+    }
+
+    // Proxy connectivity test
+    if (parsed.pathname === '/api/proxy/test' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const testProxy = {
+        enabled: Boolean(body.enabled),
+        url: typeof body.url === 'string' ? body.url.trim() : '',
+      };
+
+      const probe = async (url, headers = {}) => {
+        const t0 = Date.now();
+        try {
+          await safeFetchText(url, headers, {
+            retries: 0,
+            proxyOverride: testProxy,
+            timeoutMs: 6000,
+          });
+          return { ok: true, ms: Date.now() - t0 };
+        } catch (err) {
+          return {
+            ok: false,
+            ms: Date.now() - t0,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      };
+
+      const [sina, yahoo, binance] = await Promise.all([
+        probe('https://qt.gtimg.cn/q=usNVDA', { Referer: 'https://gu.qq.com/' }),
+        probe('https://query2.finance.yahoo.com/v8/finance/chart/NVDA?interval=1d&range=5d', {
+          Accept: 'application/json',
+        }),
+        probe('https://data-api.binance.vision/api/v3/ping', {
+          Accept: 'application/json',
+        }),
+      ]);
+
+      sendJson(200, { sina, yahoo, binance });
+      return true;
+    }
+
+    // TypeSafe AI Jev (System One) proxy
+    if (parsed.pathname === '/api/jev/systemone' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const endpoint = String(body.endpoint || 'https://api.typesafe.ai/v1/systemone').trim();
+      const apiKey = String(body.apiKey || process.env.TYPESAFE_API_KEY || '').trim();
+      const model = String(body.model || 'jev-latest').trim();
+      const state = body.state;
+      const questions = body.questions;
+
+      if (!apiKey) {
+        sendJson(400, {
+          error: '请先在「设置 → AI 分析引擎」中填入 TypeSafe AI (Jev) API Key',
+        });
+        return true;
+      }
+      if (!state || !questions) {
+        sendJson(400, { error: 'Missing Jev state or questions' });
+        return true;
+      }
+
+      const t0 = Date.now();
+      const upstream = await safePostJson(
+        endpoint,
+        { model, state, questions },
+        { Authorization: `Bearer ${apiKey}` },
+        15000
+      );
+
+      let parsedResp = {};
+      try {
+        parsedResp = JSON.parse(upstream.text);
+      } catch {
+        // ignore
+      }
+
+      if (upstream.status < 200 || upstream.status >= 300) {
+        const errMsg =
+          parsedResp?.error?.message ??
+          (typeof parsedResp?.detail === 'string' ? parsedResp.detail : undefined) ??
+          (typeof parsedResp?.message === 'string' ? parsedResp.message : undefined) ??
+          upstream.text.slice(0, 200) ??
+          `HTTP ${upstream.status}`;
+        sendJson(upstream.status >= 400 ? upstream.status : 502, {
+          error: `Jev 接口错误 (${upstream.status}): ${errMsg}`,
+        });
+        return true;
+      }
+
+      sendJson(200, { ...parsedResp, ms: Date.now() - t0 });
+      return true;
+    }
+
+    // OpenAI-compatible AI completion proxy (DeepSeek / Gemini / GPT / Ollama)
+    if (parsed.pathname === '/api/ai/chat' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const baseUrl = String(body.baseUrl ?? '').trim().replace(/\/+$/, '');
+      const apiKey = String(body.apiKey ?? '').trim();
+      const model = String(body.model ?? '').trim();
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const temperature = typeof body.temperature === 'number' ? body.temperature : 0.3;
+
+      if (!baseUrl || !model || messages.length === 0) {
+        sendJson(400, { error: '请先在「设置 → AI 分析」中配置 API 地址、模型与 Key' });
+        return true;
+      }
+
+      const endpoint = baseUrl.endsWith('/chat/completions')
+        ? baseUrl
+        : `${baseUrl}/chat/completions`;
+
+      const headers = {};
+      if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+
+      const t0 = Date.now();
+      const upstream = await safePostJson(endpoint, { model, messages, temperature }, headers, 60000);
+
+      let parsedResp = {};
+      try {
+        parsedResp = JSON.parse(upstream.text);
+      } catch {
+        // keep raw
+      }
+
+      if (upstream.status < 200 || upstream.status >= 300) {
+        const errMsg =
+          parsedResp?.error?.message ??
+          (typeof parsedResp?.message === 'string' ? parsedResp.message : undefined) ??
+          upstream.text.slice(0, 200) ??
+          `HTTP ${upstream.status}`;
+        sendJson(upstream.status >= 400 ? upstream.status : 502, {
+          error: `AI 接口错误 (${upstream.status}): ${errMsg}`,
+        });
+        return true;
+      }
+
+      const content = parsedResp?.choices?.[0]?.message?.content ?? '';
+      const reasoning = parsedResp?.choices?.[0]?.message?.reasoning_content ?? '';
+      sendJson(200, {
+        content,
+        reasoning,
+        model: parsedResp.model ?? model,
+        ms: Date.now() - t0,
+      });
+      return true;
+    }
+
+    // Proactive target news collection
+    if (parsed.pathname === '/api/news/collect' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const targets = Array.isArray(body.targets) ? body.targets : [];
+      const finnhubKey = typeof body.finnhubKey === 'string' ? body.finnhubKey : '';
+      const includeCnMacro = Boolean(body.includeCnMacro);
+      if (targets.length === 0) {
+        sendJson(200, { items: [], sources: [], fetchedAt: Math.floor(Date.now() / 1000) });
+        return true;
+      }
+      const result = await collectTargetNews(targets, finnhubKey, includeCnMacro);
+      sendJson(200, result);
+      return true;
+    }
+
+    // Crypto REST proxy
+    if (parsed.pathname === '/api/crypto/klines') {
+      const symbol = (parsed.searchParams.get('symbol') ?? '').trim().toUpperCase();
+      const interval = (parsed.searchParams.get('interval') ?? '15m').trim();
+      const limit = parsed.searchParams.get('limit') ?? '400';
+      if (!symbol) {
+        sendJson(400, { error: 'Missing symbol' });
+        return true;
+      }
+      const text = await fetchBinanceViaServer(
+        `/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(
+          interval
+        )}&limit=${encodeURIComponent(limit)}`
+      );
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(text);
+      return true;
+    }
+
+    if (parsed.pathname === '/api/crypto/tickers') {
+      const symbolsParam = parsed.searchParams.get('symbols') ?? '';
+      if (!symbolsParam) {
+        sendJson(400, { error: 'Missing symbols' });
+        return true;
+      }
+      const list = symbolsParam
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+      const encoded = encodeURIComponent(JSON.stringify(list));
+      const text = await fetchBinanceViaServer(`/ticker/24hr?symbols=${encoded}`);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(text);
+      return true;
+    }
+
+    // US stock batch quotes
+    if (parsed.pathname === '/api/us/quotes') {
+      const symbolsParam = parsed.searchParams.get('symbols') ?? '';
+      const symbols = symbolsParam
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+      if (symbols.length === 0) {
+        sendJson(400, { error: 'Missing symbols parameter' });
+        return true;
+      }
+      const tickers = await fetchTencentQuotes(symbols);
+      sendJson(200, { tickers, provider: 'tencent' });
+      return true;
+    }
+
+    // US stock K-lines
+    if (parsed.pathname === '/api/us/klines') {
+      const symbol = (parsed.searchParams.get('symbol') ?? '').trim().toUpperCase();
+      const tf = (parsed.searchParams.get('tf') ?? '15m').trim();
+      const preferred = parsed.searchParams.get('provider') ?? 'sina';
+      if (!symbol) {
+        sendJson(400, { error: 'Missing symbol parameter' });
+        return true;
+      }
+
+      const errors = [];
+      const providers =
+        preferred === 'yahoo' ? ['yahoo', 'sina', 'tencent'] : ['sina', 'tencent', 'yahoo'];
+
+      for (const p of providers) {
+        try {
+          let candles;
+          if (p === 'sina') {
+            candles = await fetchSinaUSKlines(symbol, tf);
+          } else if (p === 'tencent') {
+            if (tf !== '1d' && tf !== '1w') continue;
+            candles = await fetchTencentDailyOrWeeklyKlines(symbol, tf);
+          } else {
+            candles = await fetchYahooUSKlines(symbol, tf);
+          }
+
+          let ticker = undefined;
+          try {
+            const qMap = await fetchTencentQuotes([symbol]);
+            ticker = qMap[symbol];
+          } catch {
+            // Optional quote attach
+          }
+
+          sendJson(200, { candles, ticker, provider: p });
+          return true;
+        } catch (err) {
+          errors.push(`${p}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      sendJson(502, { error: `美股行情获取失败（${errors.join(' | ')}）` });
+      return true;
+    }
+
+    return false;
+  } catch (err) {
+    sendJson(500, {
+      error: err instanceof Error ? err.message : 'Internal proxy error',
+    });
+    return true;
+  }
+}

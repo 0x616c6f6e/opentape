@@ -1,0 +1,216 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Search, X } from 'lucide-react';
+import {
+  DEFAULT_CRYPTO_SYMBOLS,
+  DEFAULT_US_SYMBOLS,
+  formatPrice,
+  MarketType,
+  SymbolInfo,
+  TickerData,
+} from '../types/market';
+
+type SearchTab = 'all' | MarketType;
+
+interface SymbolSearchModalProps {
+  open: boolean;
+  activeSymbol: string;
+  activeMarket: MarketType;
+  tickers: Record<string, TickerData>;
+  onClose: () => void;
+  onSelect: (symbol: string, targetMarket: MarketType) => void;
+}
+
+export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
+  open,
+  activeSymbol,
+  activeMarket,
+  tickers,
+  onClose,
+  onSelect,
+}) => {
+  const [tab, setTab] = useState<SearchTab>('all');
+  const [query, setQuery] = useState('');
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (open) {
+      setTab('all');
+      setQuery('');
+      setSelectedIdx(0);
+      window.setTimeout(() => inputRef.current?.focus(), 20);
+    }
+  }, [open]);
+
+  const items = useMemo<SymbolInfo[]>(() => {
+    const q = query.trim().toUpperCase();
+    const baseList =
+      tab === 'us'
+        ? DEFAULT_US_SYMBOLS
+        : tab === 'crypto'
+        ? DEFAULT_CRYPTO_SYMBOLS
+        : [...DEFAULT_US_SYMBOLS, ...DEFAULT_CRYPTO_SYMBOLS];
+
+    const filtered = baseList.filter(
+      (s) =>
+        !q ||
+        s.symbol.includes(q) ||
+        s.displayCode.toUpperCase().includes(q) ||
+        s.name.toUpperCase().includes(q)
+    );
+
+    if (q.length >= 1) {
+      const cleanUs = q.replace(/[^A-Z0-9.-]/g, '');
+      const cleanCrypto = q.replace(/[^A-Z0-9]/g, '');
+      const normalizedCrypto = cleanCrypto.endsWith('USDT') ? cleanCrypto : `${cleanCrypto}USDT`;
+
+      if ((tab === 'all' || tab === 'us') && cleanUs && !cleanUs.endsWith('USDT')) {
+        if (!filtered.some((s) => s.market === 'us' && s.symbol === cleanUs)) {
+          filtered.push({
+            symbol: cleanUs,
+            market: 'us',
+            displayCode: cleanUs,
+            quoteAsset: 'USD',
+            name: `加载美股标的 ${cleanUs}`,
+            exchange: 'US Stock',
+            pricePrecision: 2,
+          });
+        }
+      }
+
+      if ((tab === 'all' || tab === 'crypto') && cleanCrypto.length >= 2) {
+        if (!filtered.some((s) => s.market === 'crypto' && s.symbol === normalizedCrypto)) {
+          filtered.push({
+            symbol: normalizedCrypto,
+            market: 'crypto',
+            displayCode: `${normalizedCrypto.replace(/USDT$/, '')}/USDT`,
+            quoteAsset: 'USDT',
+            name: `加载币安现货 ${normalizedCrypto}`,
+            exchange: 'Binance',
+            pricePrecision: 4,
+          });
+        }
+      }
+    }
+
+    return filtered;
+  }, [query, tab]);
+
+  useEffect(() => {
+    setSelectedIdx(0);
+  }, [query, tab]);
+
+  if (!open) return null;
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      onClose();
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setSelectedIdx((i) => Math.min(items.length - 1, i + 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setSelectedIdx((i) => Math.max(0, i - 1));
+    } else if (e.key === 'Enter' && items[selectedIdx]) {
+      onSelect(items[selectedIdx].symbol, items[selectedIdx].market);
+      onClose();
+    }
+  };
+
+  return (
+    <div className="tv-modal-backdrop" onMouseDown={onClose}>
+      <div className="tv-modal" onMouseDown={(e) => e.stopPropagation()} onKeyDown={handleKeyDown}>
+        <div className="tv-modal-head">
+          <Search size={18} style={{ color: 'var(--text-secondary)' }} />
+          <input
+            ref={inputRef}
+            className="tv-modal-input"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索任意美股或加密货币（如 NVDA、PLTR、BTC、ETH）..."
+          />
+          <button className="tv-btn tv-btn-icon" onClick={onClose} title="关闭 (Esc)">
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="tv-modal-tabs">
+          <button
+            className={`tv-modal-tab ${tab === 'all' ? 'active' : ''}`}
+            onClick={() => setTab('all')}
+          >
+            全部市场
+          </button>
+          <button
+            className={`tv-modal-tab ${tab === 'us' ? 'active' : ''}`}
+            onClick={() => setTab('us')}
+          >
+            美股（US）
+          </button>
+          <button
+            className={`tv-modal-tab ${tab === 'crypto' ? 'active' : ''}`}
+            onClick={() => setTab('crypto')}
+          >
+            加密货币（Crypto）
+          </button>
+        </div>
+
+        <div className="tv-modal-list">
+          {items.map((item, idx) => {
+            const t = tickers[item.symbol];
+            const up = (t?.changePercent24h ?? 0) >= 0;
+            const isActive = item.symbol === activeSymbol && item.market === activeMarket;
+            return (
+              <div
+                key={`${item.market}_${item.symbol}`}
+                className={`tv-modal-item ${idx === selectedIdx || isActive ? 'active' : ''}`}
+                onMouseEnter={() => setSelectedIdx(idx)}
+                onClick={() => {
+                  onSelect(item.symbol, item.market);
+                  onClose();
+                }}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontWeight: 700,
+                      fontSize: 13.5,
+                      color: 'var(--text-bright)',
+                    }}
+                  >
+                    <span>{item.displayCode}</span>
+                    <span className={`tv-badge-market mini ${item.market}`}>
+                      {item.market === 'us' ? '美股' : '加密'}
+                    </span>
+                  </span>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                    {item.name} · {item.exchange}
+                  </span>
+                </div>
+
+                {t && (
+                  <div
+                    className="tabular-nums"
+                    style={{ display: 'flex', alignItems: 'center', gap: 10 }}
+                  >
+                    <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {item.market === 'us' ? '$' : ''}
+                      {formatPrice(t.price, item.pricePrecision)}
+                    </span>
+                    <span className={`tv-wl-chg ${up ? 'bg-up' : 'bg-down'}`}>
+                      {up ? '+' : ''}
+                      {t.changePercent24h.toFixed(2)}%
+                    </span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};

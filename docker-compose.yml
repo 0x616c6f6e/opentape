@@ -1,0 +1,18 @@
+services:
+  chartpulse:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: chartpulse:latest
+    container_name: chartpulse
+    ports:
+      - "8080:8080"
+    environment:
+      - PORT=8080
+      # Optional: HTTP proxy for Yahoo Finance / Binance / Gemini / GPT / Jev
+      # On Windows/Mac Docker Desktop, use http://host.docker.internal:7890
+      - PROXY_URL=${PROXY_URL:-}
+      # Optional: Runtime API keys (can also be configured in the web UI Settings)
+      - FINNHUB_API_KEY=${FINNHUB_API_KEY:-}
+      - TYPESAFE_API_KEY=${TYPESAFE_API_KEY:-}
+    restart: unless-stopped

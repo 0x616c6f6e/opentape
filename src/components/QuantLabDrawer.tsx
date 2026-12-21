@@ -1,0 +1,922 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Activity,
+  Bot,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
+  RotateCcw,
+  TrendingUp,
+  Wallet,
+  X,
+} from 'lucide-react';
+import {
+  formatPrice,
+  getSymbolInfo,
+  MarketType,
+  TickerData,
+  Timeframe,
+} from '../types/market';
+import {
+  BacktestResult,
+  PaperAccountState,
+  PaperPosition,
+  STRATEGY_LIST,
+  StrategyConfig,
+  StrategyId,
+} from '../services/quantEngine';
+
+export type QuantDrawerTab = 'backtest' | 'paper';
+
+interface QuantLabDrawerProps {
+  open: boolean;
+  activeTab: QuantDrawerTab;
+  symbol: string;
+  market: MarketType;
+  timeframe: Timeframe;
+  currentPrice: number;
+  tickers: Record<string, TickerData>;
+  strategyConfig: StrategyConfig;
+  backtestResult: BacktestResult;
+  showMarkersOnChart: boolean;
+  paperAccount: PaperAccountState;
+  autoPaperEnabled: boolean;
+  onChangeTab: (tab: QuantDrawerTab) => void;
+  onClose: () => void;
+  onUpdateStrategy: (patch: Partial<StrategyConfig>) => void;
+  onToggleMarkersOnChart: () => void;
+  onToggleAutoPaper: () => void;
+  onPaperOrder: (params: {
+    side: 'long' | 'short';
+    notionalUsd: number;
+    stopLossPct: number;
+    takeProfitPct: number;
+  }) => void;
+  onClosePaperPosition: (posId: string, reason?: string) => void;
+  onResetPaperAccount: () => void;
+  onSelectSymbol: (symbol: string, market: MarketType) => void;
+}
+
+function fmtTime(tsSec: number): string {
+  const d = new Date(tsSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtUsd(val: number): string {
+  const sign = val > 0 ? '+' : val < 0 ? '-' : '';
+  return `${sign}$${Math.abs(val).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
+  open,
+  activeTab,
+  symbol,
+  market,
+  timeframe,
+  currentPrice,
+  tickers,
+  strategyConfig,
+  backtestResult,
+  showMarkersOnChart,
+  paperAccount,
+  autoPaperEnabled,
+  onChangeTab,
+  onClose,
+  onUpdateStrategy,
+  onToggleMarkersOnChart,
+  onToggleAutoPaper,
+  onPaperOrder,
+  onClosePaperPosition,
+  onResetPaperAccount,
+  onSelectSymbol,
+}) => {
+  const [expanded, setExpanded] = useState(false);
+  const [btView, setBtView] = useState<'equity' | 'trades'>('equity');
+  const [paperView, setPaperView] = useState<'positions' | 'history'>('positions');
+  const [orderSide, setOrderSide] = useState<'long' | 'short'>('long');
+  const [orderUsd, setOrderUsd] = useState<string>('10000');
+  const [orderSlPct, setOrderSlPct] = useState<string>('3');
+  const [orderTpPct, setOrderTpPct] = useState<string>('6');
+
+  const info = useMemo(() => getSymbolInfo(symbol, market), [symbol, market]);
+
+  // Compute live Paper Account valuation across all open positions
+  const paperStats = useMemo(() => {
+    let marginAndValue = 0;
+    let unrealizedPnl = 0;
+    const enrichedPositions = paperAccount.positions.map((pos) => {
+      const livePx =
+        tickers[pos.symbol]?.price ??
+        (pos.symbol === symbol && currentPrice > 0 ? currentPrice : pos.entryPrice);
+      const pnl =
+        pos.side === 'long'
+          ? (livePx - pos.entryPrice) * pos.qty
+          : (pos.entryPrice - livePx) * pos.qty;
+      const costBasis = pos.entryPrice * pos.qty;
+      const pnlPct = costBasis > 0 ? (pnl / costBasis) * 100 : 0;
+      marginAndValue += costBasis + pnl;
+      unrealizedPnl += pnl;
+      return { pos, livePx, pnl, pnlPct };
+    });
+    const totalEquity = paperAccount.cash + marginAndValue;
+    const totalReturnPct =
+      paperAccount.initialCapital > 0
+        ? ((totalEquity - paperAccount.initialCapital) / paperAccount.initialCapital) * 100
+        : 0;
+    return { totalEquity, unrealizedPnl, totalReturnPct, enrichedPositions };
+  }, [paperAccount, tickers, symbol, currentPrice]);
+
+  // Build crisp SVG Equity Curve path
+  const equitySvg = useMemo(() => {
+    const pts = backtestResult.equityCurve;
+    if (pts.length < 2) return null;
+    const w = 680;
+    const h = 112;
+    const padX = 6;
+    const padY = 10;
+
+    let minEq = backtestResult.metrics.initialCapital;
+    let maxEq = backtestResult.metrics.initialCapital;
+    for (const p of pts) {
+      if (p.equity < minEq) minEq = p.equity;
+      if (p.equity > maxEq) maxEq = p.equity;
+    }
+    const span = Math.max(maxEq - minEq, backtestResult.metrics.initialCapital * 0.01);
+    const toX = (i: number) => padX + (i / (pts.length - 1)) * (w - padX * 2);
+    const toY = (eq: number) => h - padY - ((eq - minEq) / span) * (h - padY * 2);
+
+    const linePath = pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${toX(i).toFixed(1)},${toY(p.equity).toFixed(1)}`)
+      .join(' ');
+    const baseY = toY(backtestResult.metrics.initialCapital);
+    const areaPath = `${linePath} L${toX(pts.length - 1).toFixed(1)},${(h - padY).toFixed(
+      1
+    )} L${toX(0).toFixed(1)},${(h - padY).toFixed(1)} Z`;
+
+    return { w, h, linePath, areaPath, baseY, minEq, maxEq };
+  }, [backtestResult]);
+
+  if (!open) return null;
+
+  const m = backtestResult.metrics;
+  const activeStrategyMeta =
+    STRATEGY_LIST.find((s) => s.id === strategyConfig.strategyId) ?? STRATEGY_LIST[0];
+
+  const handleSubmitOrder = () => {
+    const usd = parseFloat(orderUsd);
+    if (!Number.isFinite(usd) || usd <= 0 || currentPrice <= 0) return;
+    onPaperOrder({
+      side: orderSide,
+      notionalUsd: usd,
+      stopLossPct: Math.max(0, parseFloat(orderSlPct) || 0),
+      takeProfitPct: Math.max(0, parseFloat(orderTpPct) || 0),
+    });
+  };
+
+  return (
+    <section className={`tv-quant-drawer ${expanded ? 'expanded' : ''}`} aria-label="量化实验室">
+      {/* Drawer Header Bar */}
+      <div className="tv-quant-header">
+        <div className="tv-quant-tabs">
+          <button
+            className={`tv-quant-tab ${activeTab === 'backtest' ? 'active' : ''}`}
+            onClick={() => onChangeTab('backtest')}
+          >
+            <Activity size={13} />
+            <span>策略回测</span>
+            <span className="tv-quant-tab-meta">
+              {info.displayCode} · {timeframe.toUpperCase()} · {activeStrategyMeta.shortName}
+            </span>
+          </button>
+
+          <button
+            className={`tv-quant-tab ${activeTab === 'paper' ? 'active' : ''}`}
+            onClick={() => onChangeTab('paper')}
+          >
+            <Wallet size={13} />
+            <span>模拟盘 (Paper)</span>
+            <span
+              className={`tv-quant-tab-pill tabular-nums ${
+                paperStats.totalReturnPct >= 0 ? 'up' : 'down'
+              }`}
+            >
+              ${paperStats.totalEquity.toLocaleString('en-US', { maximumFractionDigits: 0 })} (
+              {paperStats.totalReturnPct >= 0 ? '+' : ''}
+              {paperStats.totalReturnPct.toFixed(2)}%)
+            </span>
+            {autoPaperEnabled && <span className="tv-quant-bot-pill">🤖 跟单中</span>}
+          </button>
+        </div>
+
+        <div className="tv-quant-actions">
+          {activeTab === 'backtest' && (
+            <button
+              className={`tv-btn ${showMarkersOnChart ? 'active' : ''}`}
+              style={{ height: 24, fontSize: 11.5, padding: '0 8px' }}
+              onClick={onToggleMarkersOnChart}
+              title="在 K 线图上显示或隐藏回测买卖点箭头"
+            >
+              {showMarkersOnChart ? <Eye size={12} /> : <EyeOff size={12} />}
+              <span>图上买卖点</span>
+            </button>
+          )}
+
+          <button
+            className="tv-btn tv-btn-icon"
+            style={{ width: 24, height: 24 }}
+            onClick={() => setExpanded((e) => !e)}
+            title={expanded ? '恢复标准高度' : '展开更高视图'}
+          >
+            {expanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+          </button>
+
+          <button
+            className="tv-btn tv-btn-icon"
+            style={{ width: 24, height: 24 }}
+            onClick={onClose}
+            title="收起量化面板"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      </div>
+
+      {/* TAB 1: STRATEGY BACKTESTER */}
+      {activeTab === 'backtest' && (
+        <div className="tv-quant-body">
+          {/* Strategy Selector & Parameters Strip */}
+          <div className="tv-quant-params">
+            <select
+              className="tv-slot-provider-select"
+              style={{ height: 26 }}
+              value={strategyConfig.strategyId}
+              onChange={(e) => onUpdateStrategy({ strategyId: e.target.value as StrategyId })}
+            >
+              {STRATEGY_LIST.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+
+            {strategyConfig.strategyId === 'ma_cross' && (
+              <>
+                <label className="tv-qparam">
+                  <span>快线</span>
+                  <input
+                    type="number"
+                    min={2}
+                    max={100}
+                    value={strategyConfig.fastPeriod}
+                    onChange={(e) => onUpdateStrategy({ fastPeriod: Number(e.target.value) || 7 })}
+                  />
+                </label>
+                <label className="tv-qparam">
+                  <span>慢线</span>
+                  <input
+                    type="number"
+                    min={3}
+                    max={250}
+                    value={strategyConfig.slowPeriod}
+                    onChange={(e) => onUpdateStrategy({ slowPeriod: Number(e.target.value) || 25 })}
+                  />
+                </label>
+                <label className="tv-qparam-check">
+                  <input
+                    type="checkbox"
+                    checked={strategyConfig.useEma}
+                    onChange={(e) => onUpdateStrategy({ useEma: e.target.checked })}
+                  />
+                  <span>EMA</span>
+                </label>
+              </>
+            )}
+
+            {strategyConfig.strategyId === 'rsi_reversion' && (
+              <>
+                <label className="tv-qparam">
+                  <span>周期</span>
+                  <input
+                    type="number"
+                    min={2}
+                    max={50}
+                    value={strategyConfig.rsiPeriod}
+                    onChange={(e) => onUpdateStrategy({ rsiPeriod: Number(e.target.value) || 14 })}
+                  />
+                </label>
+                <label className="tv-qparam">
+                  <span>超卖</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={49}
+                    value={strategyConfig.rsiOversold}
+                    onChange={(e) => onUpdateStrategy({ rsiOversold: Number(e.target.value) || 30 })}
+                  />
+                </label>
+                <label className="tv-qparam">
+                  <span>超买</span>
+                  <input
+                    type="number"
+                    min={51}
+                    max={95}
+                    value={strategyConfig.rsiOverbought}
+                    onChange={(e) =>
+                      onUpdateStrategy({ rsiOverbought: Number(e.target.value) || 70 })
+                    }
+                  />
+                </label>
+              </>
+            )}
+
+            {strategyConfig.strategyId === 'boll_band' && (
+              <>
+                <label className="tv-qparam">
+                  <span>周期</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={100}
+                    value={strategyConfig.bollPeriod}
+                    onChange={(e) => onUpdateStrategy({ bollPeriod: Number(e.target.value) || 20 })}
+                  />
+                </label>
+                <label className="tv-qparam">
+                  <span>标准差</span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    min={1}
+                    max={4}
+                    value={strategyConfig.bollStd}
+                    onChange={(e) => onUpdateStrategy({ bollStd: Number(e.target.value) || 2 })}
+                  />
+                </label>
+                <select
+                  className="tv-slot-provider-select"
+                  style={{ height: 26 }}
+                  value={strategyConfig.bollMode}
+                  onChange={(e) =>
+                    onUpdateStrategy({ bollMode: e.target.value as 'reversion' | 'breakout' })
+                  }
+                >
+                  <option value="reversion">下轨反弹回归</option>
+                  <option value="breakout">上轨动量突破</option>
+                </select>
+              </>
+            )}
+
+            {strategyConfig.strategyId === 'donchian' && (
+              <>
+                <label className="tv-qparam">
+                  <span>入场周期</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={120}
+                    value={strategyConfig.donchianEntry}
+                    onChange={(e) =>
+                      onUpdateStrategy({ donchianEntry: Number(e.target.value) || 20 })
+                    }
+                  />
+                </label>
+                <label className="tv-qparam">
+                  <span>离场周期</span>
+                  <input
+                    type="number"
+                    min={2}
+                    max={80}
+                    value={strategyConfig.donchianExit}
+                    onChange={(e) =>
+                      onUpdateStrategy({ donchianExit: Number(e.target.value) || 10 })
+                    }
+                  />
+                </label>
+              </>
+            )}
+
+            <div className="tv-divider-v" style={{ height: 16 }} />
+
+            <label className="tv-qparam">
+              <span>止损%</span>
+              <input
+                type="number"
+                step={0.5}
+                min={0}
+                max={50}
+                value={strategyConfig.stopLossPct}
+                onChange={(e) =>
+                  onUpdateStrategy({ stopLossPct: Math.max(0, Number(e.target.value) || 0) })
+                }
+              />
+            </label>
+            <label className="tv-qparam">
+              <span>止盈%</span>
+              <input
+                type="number"
+                step={0.5}
+                min={0}
+                max={200}
+                value={strategyConfig.takeProfitPct}
+                onChange={(e) =>
+                  onUpdateStrategy({ takeProfitPct: Math.max(0, Number(e.target.value) || 0) })
+                }
+              />
+            </label>
+            <label className="tv-qparam">
+              <span>费率bps</span>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={strategyConfig.feeBps}
+                onChange={(e) =>
+                  onUpdateStrategy({ feeBps: Math.max(0, Number(e.target.value) || 0) })
+                }
+              />
+            </label>
+            <label className="tv-qparam-check">
+              <input
+                type="checkbox"
+                checked={strategyConfig.allowShort}
+                onChange={(e) => onUpdateStrategy({ allowShort: e.target.checked })}
+              />
+              <span>允许做空</span>
+            </label>
+          </div>
+
+          {/* KPI Strip */}
+          <div className="tv-quant-kpis tabular-nums">
+            <div className="tv-qkpi">
+              <span className="tv-qkpi-lbl">策略净收益</span>
+              <span className={`tv-qkpi-val ${m.netProfit >= 0 ? 'text-up' : 'text-down'}`}>
+                {fmtUsd(m.netProfit)} ({m.netProfitPct >= 0 ? '+' : ''}
+                {m.netProfitPct.toFixed(2)}%)
+              </span>
+            </div>
+            <div className="tv-qkpi">
+              <span className="tv-qkpi-lbl">同期买入持有</span>
+              <span className={`tv-qkpi-val ${m.buyHoldPct >= 0 ? 'text-up' : 'text-down'}`}>
+                {m.buyHoldPct >= 0 ? '+' : ''}
+                {m.buyHoldPct.toFixed(2)}%
+              </span>
+            </div>
+            <div className="tv-qkpi">
+              <span className="tv-qkpi-lbl">胜率</span>
+              <span className="tv-qkpi-val">
+                {m.winRate.toFixed(1)}% ({m.winningTrades}胜/{m.losingTrades}负)
+              </span>
+            </div>
+            <div className="tv-qkpi">
+              <span className="tv-qkpi-lbl">盈亏比 (PF)</span>
+              <span className="tv-qkpi-val">{m.profitFactor.toFixed(2)}</span>
+            </div>
+            <div className="tv-qkpi">
+              <span className="tv-qkpi-lbl">最大回撤</span>
+              <span className="tv-qkpi-val text-down">-{m.maxDrawdownPct.toFixed(2)}%</span>
+            </div>
+            <div className="tv-qkpi">
+              <span className="tv-qkpi-lbl">年化夏普 / 手续费</span>
+              <span className="tv-qkpi-val">
+                {m.sharpeRatio.toFixed(2)} · ${m.totalFees.toFixed(1)}
+              </span>
+            </div>
+          </div>
+
+          {/* Sub-view Switcher: Equity Curve vs Trades List */}
+          <div className="tv-quant-subbar">
+            <div style={{ display: 'inline-flex', gap: 6 }}>
+              <button
+                className={`tv-wl-chip ${btView === 'equity' ? 'active' : ''}`}
+                onClick={() => setBtView('equity')}
+              >
+                净值曲线
+              </button>
+              <button
+                className={`tv-wl-chip ${btView === 'trades' ? 'active' : ''}`}
+                onClick={() => setBtView('trades')}
+              >
+                逐笔成交 ({backtestResult.trades.length})
+              </button>
+            </div>
+            <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+              {activeStrategyMeta.desc} · 含滑点 {strategyConfig.slippageBps}bps
+            </span>
+          </div>
+
+          <div className="tv-quant-scroll">
+            {btView === 'equity' ? (
+              equitySvg ? (
+                <div className="tv-equity-wrap">
+                  <svg
+                    viewBox={`0 0 ${equitySvg.w} ${equitySvg.h}`}
+                    preserveAspectRatio="none"
+                    className="tv-equity-svg"
+                  >
+                    <defs>
+                      <linearGradient id="tvEqFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop
+                          offset="0%"
+                          stopColor={m.netProfit >= 0 ? '#26a69a' : '#ef5350'}
+                          stopOpacity="0.30"
+                        />
+                        <stop
+                          offset="100%"
+                          stopColor={m.netProfit >= 0 ? '#26a69a' : '#ef5350'}
+                          stopOpacity="0.02"
+                        />
+                      </linearGradient>
+                    </defs>
+                    <line
+                      x1={0}
+                      x2={equitySvg.w}
+                      y1={equitySvg.baseY}
+                      y2={equitySvg.baseY}
+                      stroke="var(--border-strong)"
+                      strokeDasharray="4 4"
+                      strokeWidth="1"
+                    />
+                    <path d={equitySvg.areaPath} fill="url(#tvEqFill)" />
+                    <path
+                      d={equitySvg.linePath}
+                      fill="none"
+                      stroke={m.netProfit >= 0 ? '#26a69a' : '#ef5350'}
+                      strokeWidth="1.8"
+                    />
+                  </svg>
+                  <div className="tv-equity-labels tabular-nums">
+                    <span>初始 ${m.initialCapital.toLocaleString()}</span>
+                    <span>
+                      区间最低 ${equitySvg.minEq.toFixed(0)} · 最高 ${equitySvg.maxEq.toFixed(0)}
+                    </span>
+                    <span className={m.netProfit >= 0 ? 'text-up' : 'text-down'}>
+                      期末 ${m.finalEquity.toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="tv-quant-empty">当前 K 线数量不足，加载更多行情后即可生成回测曲线</div>
+              )
+            ) : backtestResult.trades.length === 0 ? (
+              <div className="tv-quant-empty">当前参数在已加载 K 线区间内尚未触发完整交易</div>
+            ) : (
+              <table className="tv-quant-table tabular-nums">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>方向</th>
+                    <th>入场时间 / 价格</th>
+                    <th>离场时间 / 价格</th>
+                    <th>离场原因</th>
+                    <th style={{ textAlign: 'right' }}>净盈亏</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {backtestResult.trades.map((tr, idx) => (
+                    <tr key={tr.id}>
+                      <td>{backtestResult.trades.length - idx}</td>
+                      <td>
+                        <span className={`tv-badge-market mini ${tr.side === 'long' ? 'crypto' : 'us'}`}>
+                          {tr.side === 'long' ? '做多' : '做空'}
+                        </span>
+                      </td>
+                      <td>
+                        {fmtTime(tr.entryTime)} · {formatPrice(tr.entryPrice, info.pricePrecision)}
+                      </td>
+                      <td>
+                        {fmtTime(tr.exitTime)} · {formatPrice(tr.exitPrice, info.pricePrecision)}
+                      </td>
+                      <td>
+                        {tr.exitReason === 'stop_loss'
+                          ? '触发止损'
+                          : tr.exitReason === 'take_profit'
+                          ? '触发止盈'
+                          : tr.exitReason === 'eod'
+                          ? '期末结算'
+                          : '策略信号'}
+                      </td>
+                      <td
+                        style={{ textAlign: 'right', fontWeight: 700 }}
+                        className={tr.pnl >= 0 ? 'text-up' : 'text-down'}
+                      >
+                        {fmtUsd(tr.pnl)} ({tr.pnlPct >= 0 ? '+' : ''}
+                        {tr.pnlPct.toFixed(2)}%)
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: PAPER TRADING */}
+      {activeTab === 'paper' && (
+        <div className="tv-quant-body tv-paper-grid">
+          {/* Left: Instant Simulated Order Ticket + Auto Strategy Toggle */}
+          <div className="tv-paper-ticket">
+            <div className="tv-paper-ticket-head">
+              <span style={{ fontWeight: 700, fontSize: 12.5, color: 'var(--text-bright)' }}>
+                {info.displayCode} 模拟下单
+              </span>
+              <span className="tabular-nums" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                现价 {currentPrice > 0 ? formatPrice(currentPrice, info.pricePrecision) : '--'}
+              </span>
+            </div>
+
+            <div className="tv-paper-side-row">
+              <button
+                className={`tv-paper-side-btn buy ${orderSide === 'long' ? 'active' : ''}`}
+                onClick={() => setOrderSide('long')}
+              >
+                买入做多
+              </button>
+              <button
+                className={`tv-paper-side-btn sell ${orderSide === 'short' ? 'active' : ''}`}
+                onClick={() => setOrderSide('short')}
+              >
+                卖出做空
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input
+                className="tv-input"
+                style={{ height: 28, fontSize: 12 }}
+                type="number"
+                min={10}
+                value={orderUsd}
+                onChange={(e) => setOrderUsd(e.target.value)}
+                placeholder="下单金额 (USD)"
+              />
+              <div style={{ display: 'inline-flex', gap: 3 }}>
+                {[0.1, 0.25, 0.5, 1].map((frac) => (
+                  <button
+                    key={frac}
+                    className="tv-preset-chip"
+                    style={{ padding: '3px 6px' }}
+                    onClick={() =>
+                      setOrderUsd(Math.max(10, Math.floor(paperAccount.cash * frac)).toString())
+                    }
+                  >
+                    {frac * 100}%
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+              <label className="tv-qparam" style={{ justifyContent: 'space-between' }}>
+                <span>止损%</span>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0}
+                  value={orderSlPct}
+                  onChange={(e) => setOrderSlPct(e.target.value)}
+                />
+              </label>
+              <label className="tv-qparam" style={{ justifyContent: 'space-between' }}>
+                <span>止盈%</span>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0}
+                  value={orderTpPct}
+                  onChange={(e) => setOrderTpPct(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <button
+              className={`tv-btn ${orderSide === 'long' ? 'tv-paper-exec-buy' : 'tv-paper-exec-sell'}`}
+              style={{ height: 30, justifyContent: 'center', fontWeight: 700 }}
+              disabled={currentPrice <= 0 || paperAccount.cash < 10}
+              onClick={handleSubmitOrder}
+            >
+              <TrendingUp size={13} />
+              <span>
+                市价{orderSide === 'long' ? '买入做多' : '卖出做空'} {info.displayCode}
+              </span>
+            </button>
+
+            <div className="tv-paper-auto-row">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11.5 }}>
+                <Bot size={13} style={{ color: autoPaperEnabled ? '#26a69a' : 'var(--text-secondary)' }} />
+                <span>当前策略自动跟单 ({activeStrategyMeta.shortName})</span>
+              </div>
+              <button
+                role="switch"
+                aria-checked={autoPaperEnabled}
+                className={`tv-switch ${autoPaperEnabled ? 'on' : ''}`}
+                style={{ transform: 'scale(0.82)' }}
+                onClick={onToggleAutoPaper}
+              >
+                <span className="tv-switch-thumb" />
+              </button>
+            </div>
+          </div>
+
+          {/* Right: Paper Account Summary + Open Positions / Trade History */}
+          <div className="tv-paper-ledger">
+            <div className="tv-paper-acct-bar tabular-nums">
+              <div className="tv-paper-stat">
+                <span>总净值</span>
+                <strong>${paperStats.totalEquity.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+              </div>
+              <div className="tv-paper-stat">
+                <span>可用现金</span>
+                <strong>${paperAccount.cash.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+              </div>
+              <div className="tv-paper-stat">
+                <span>浮动盈亏</span>
+                <strong className={paperStats.unrealizedPnl >= 0 ? 'text-up' : 'text-down'}>
+                  {fmtUsd(paperStats.unrealizedPnl)}
+                </strong>
+              </div>
+              <div className="tv-paper-stat">
+                <span>已实现盈亏</span>
+                <strong className={paperAccount.realizedPnl >= 0 ? 'text-up' : 'text-down'}>
+                  {fmtUsd(paperAccount.realizedPnl)}
+                </strong>
+              </div>
+              <button
+                className="tv-btn"
+                style={{ height: 24, fontSize: 11, marginLeft: 'auto' }}
+                onClick={onResetPaperAccount}
+                title="清空持仓并将模拟盘重置为 $100,000"
+              >
+                <RotateCcw size={11} />
+                <span>重置</span>
+              </button>
+            </div>
+
+            <div className="tv-quant-subbar" style={{ padding: '4px 10px' }}>
+              <div style={{ display: 'inline-flex', gap: 6 }}>
+                <button
+                  className={`tv-wl-chip ${paperView === 'positions' ? 'active' : ''}`}
+                  onClick={() => setPaperView('positions')}
+                >
+                  当前持仓 ({paperAccount.positions.length})
+                </button>
+                <button
+                  className={`tv-wl-chip ${paperView === 'history' ? 'active' : ''}`}
+                  onClick={() => setPaperView('history')}
+                >
+                  成交记录 ({paperAccount.history.length})
+                </button>
+              </div>
+              <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                持仓均价/止盈止损线会自动叠加在 K 线图上 · 按账号云端保存
+              </span>
+            </div>
+
+            <div className="tv-quant-scroll">
+              {paperView === 'positions' ? (
+                paperStats.enrichedPositions.length === 0 ? (
+                  <div className="tv-quant-empty">
+                    暂无模拟持仓，可在左侧市价下单或开启「当前策略自动跟单」
+                  </div>
+                ) : (
+                  <table className="tv-quant-table tabular-nums">
+                    <thead>
+                      <tr>
+                        <th>标的</th>
+                        <th>方向</th>
+                        <th>数量</th>
+                        <th>均价 / 现价</th>
+                        <th>止盈 / 止损</th>
+                        <th style={{ textAlign: 'right' }}>浮动盈亏</th>
+                        <th style={{ textAlign: 'right' }}>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {paperStats.enrichedPositions.map(({ pos, livePx, pnl, pnlPct }: {
+                        pos: PaperPosition;
+                        livePx: number;
+                        pnl: number;
+                        pnlPct: number;
+                      }) => {
+                        const pInfo = getSymbolInfo(pos.symbol, pos.market);
+                        return (
+                          <tr key={pos.id}>
+                            <td>
+                              <button
+                                className="tv-slot-link-btn"
+                                onClick={() => onSelectSymbol(pos.symbol, pos.market)}
+                              >
+                                {pInfo.displayCode}
+                              </button>
+                            </td>
+                            <td>
+                              <span
+                                className={`tv-badge-market mini ${
+                                  pos.side === 'long' ? 'crypto' : 'us'
+                                }`}
+                              >
+                                {pos.side === 'long' ? '多' : '空'}
+                                {pos.source === 'strategy' ? '·策' : ''}
+                              </span>
+                            </td>
+                            <td>{pos.qty >= 1 ? pos.qty.toFixed(3) : pos.qty.toFixed(5)}</td>
+                            <td>
+                              {formatPrice(pos.entryPrice, pInfo.pricePrecision)} /{' '}
+                              {formatPrice(livePx, pInfo.pricePrecision)}
+                            </td>
+                            <td style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                              {pos.takeProfit
+                                ? formatPrice(pos.takeProfit, pInfo.pricePrecision)
+                                : '-'}
+                              {' / '}
+                              {pos.stopLoss
+                                ? formatPrice(pos.stopLoss, pInfo.pricePrecision)
+                                : '-'}
+                            </td>
+                            <td
+                              style={{ textAlign: 'right', fontWeight: 700 }}
+                              className={pnl >= 0 ? 'text-up' : 'text-down'}
+                            >
+                              {fmtUsd(pnl)} ({pnlPct >= 0 ? '+' : ''}
+                              {pnlPct.toFixed(2)}%)
+                            </td>
+                            <td style={{ textAlign: 'right' }}>
+                              <button
+                                className="tv-preset-chip"
+                                onClick={() => onClosePaperPosition(pos.id, '手动市价平仓')}
+                              >
+                                平仓
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )
+              ) : paperAccount.history.length === 0 ? (
+                <div className="tv-quant-empty">暂无模拟成交记录</div>
+              ) : (
+                <table className="tv-quant-table tabular-nums">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>标的</th>
+                      <th>动作</th>
+                      <th>成交价</th>
+                      <th>来源 / 原因</th>
+                      <th style={{ textAlign: 'right' }}>盈亏</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {paperAccount.history.slice(0, 60).map((rec) => {
+                      const rInfo = getSymbolInfo(rec.symbol, rec.market);
+                      const actLabel =
+                        rec.action === 'open_long'
+                          ? '开多'
+                          : rec.action === 'close_long'
+                          ? '平多'
+                          : rec.action === 'open_short'
+                          ? '开空'
+                          : '平空';
+                      return (
+                        <tr key={rec.id}>
+                          <td>{fmtTime(Math.floor(rec.timestamp / 1000))}</td>
+                          <td>{rInfo.displayCode}</td>
+                          <td>{actLabel}</td>
+                          <td>{formatPrice(rec.price, rInfo.pricePrecision)}</td>
+                          <td style={{ color: 'var(--text-secondary)' }}>{rec.reason}</td>
+                          <td
+                            style={{ textAlign: 'right', fontWeight: 700 }}
+                            className={
+                              rec.pnl === undefined
+                                ? ''
+                                : rec.pnl >= 0
+                                ? 'text-up'
+                                : 'text-down'
+                            }
+                          >
+                            {rec.pnl === undefined
+                              ? `-$${rec.fee.toFixed(2)}费`
+                              : `${fmtUsd(rec.pnl)} (${(rec.pnlPct ?? 0) >= 0 ? '+' : ''}${(
+                                  rec.pnlPct ?? 0
+                                ).toFixed(2)}%)`}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+};

@@ -1,6 +1,7 @@
 import { MarketType, ThemeMode } from './market';
 import { USProvider } from '../services/usStockService';
 import { CryptoProvider } from '../services/cryptoService';
+import { DEFAULT_PAPER_ACCOUNT, PaperAccountState } from '../services/quantEngine';
 
 export type ColorScheme = 'green-up' | 'red-up';
 export type AIProviderPreset = 'openai' | 'sub2api' | 'gemini' | 'deepseek' | 'custom';
@@ -278,6 +279,8 @@ export interface AppSettings {
   // Persistent Watchlist customization (synced per Google account)
   watchlistCustomItems: Array<{ symbol: string; market: MarketType }>;
   watchlistRemovedKeys: string[];
+  // Persistent Paper Trading Account (synced per Google account)
+  paperAccount: PaperAccountState;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -320,6 +323,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   webhookPushOnPriceAlert: true,
   watchlistCustomItems: [],
   watchlistRemovedKeys: [],
+  paperAccount: DEFAULT_PAPER_ACCOUNT,
 };
 
 export interface ResolvedAIModuleEndpoint {

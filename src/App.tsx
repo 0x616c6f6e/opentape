@@ -65,8 +65,14 @@ import {
 } from './services/usStockService';
 import { TopToolbar } from './components/TopToolbar';
 import { LeftToolbar } from './components/LeftToolbar';
-import { ChartCanvas, ChartCanvasHandle, ChartContextMenuPayload } from './components/ChartCanvas';
+import {
+  ChartCanvas,
+  ChartCanvasHandle,
+  ChartContextMenuPayload,
+  ChartPositionLine,
+} from './components/ChartCanvas';
 import { ContextMenu, ContextMenuEntry } from './components/ContextMenu';
+import { QuantDrawerTab, QuantLabDrawer } from './components/QuantLabDrawer';
 import { WatchlistPanel } from './components/WatchlistPanel';
 import { BottomBar } from './components/BottomBar';
 import { SymbolSearchModal, SymbolSearchMode } from './components/SymbolSearchModal';
@@ -94,6 +100,15 @@ import {
   sendWebhookSignal,
   WebhookSignalPayload,
 } from './services/webhookService';
+import {
+  DEFAULT_PAPER_ACCOUNT,
+  DEFAULT_STRATEGY_CONFIG,
+  PaperAccountState,
+  PaperPosition,
+  PaperTradeRecord,
+  runBacktest,
+  StrategyConfig,
+} from './services/quantEngine';
 import {
   JevNewsScore,
   JevRegimeSignal,
@@ -200,6 +215,14 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
 
   const [priceScaleMode, setPriceScaleMode] = useState<PriceScaleMode>('normal');
   const [autoScale, setAutoScale] = useState<boolean>(true);
+
+  // Quant Lab (Strategy Backtest + Paper Trading)
+  const [quantOpen, setQuantOpen] = useState<boolean>(false);
+  const [quantTab, setQuantTab] = useState<QuantDrawerTab>('backtest');
+  const [strategyConfig, setStrategyConfig] = useState<StrategyConfig>(DEFAULT_STRATEGY_CONFIG);
+  const [showMarkersOnChart, setShowMarkersOnChart] = useState<boolean>(true);
+  const [autoPaperEnabled, setAutoPaperEnabled] = useState<boolean>(false);
+  const lastAutoSignalKeyRef = useRef<string>('');
 
   const chartRef = useRef<ChartCanvasHandle>(null);
   const activeLastCandleRef = useRef<Candle | null>(null);
@@ -1342,6 +1365,330 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     setReloadNonce((n) => n + 1);
   }, []);
 
+  const paperAccount: PaperAccountState = useMemo(() => {
+    const raw = settings.paperAccount;
+    if (!raw || typeof raw.cash !== 'number') return DEFAULT_PAPER_ACCOUNT;
+    return {
+      initialCapital: raw.initialCapital || 100000,
+      cash: raw.cash,
+      realizedPnl: raw.realizedPnl || 0,
+      totalFees: raw.totalFees || 0,
+      positions: Array.isArray(raw.positions) ? raw.positions : [],
+      history: Array.isArray(raw.history) ? raw.history : [],
+    };
+  }, [settings.paperAccount]);
+
+  const activeLivePrice =
+    tickers[symbol]?.price ?? (candles.length > 0 ? candles[candles.length - 1].close : 0);
+
+  const backtestResult = useMemo(() => {
+    const isRedUp = settings.colorScheme === 'red-up';
+    return runBacktest(candles, strategyConfig, timeframe, market, {
+      up: isRedUp ? '#ef5350' : '#26a69a',
+      down: isRedUp ? '#26a69a' : '#ef5350',
+    });
+  }, [candles, strategyConfig, timeframe, market, settings.colorScheme]);
+
+  const activePositionLines = useMemo<ChartPositionLine[]>(() => {
+    const lines: ChartPositionLine[] = [];
+    const matching = paperAccount.positions.filter(
+      (p) => p.symbol === symbol && p.market === market
+    );
+    for (const pos of matching) {
+      lines.push({
+        price: pos.entryPrice,
+        color: '#2962ff',
+        title: `模拟${pos.side === 'long' ? '多仓' : '空仓'}`,
+        dashed: false,
+      });
+      if (pos.takeProfit && pos.takeProfit > 0) {
+        lines.push({
+          price: pos.takeProfit,
+          color: '#26a69a',
+          title: '模拟止盈',
+          dashed: true,
+        });
+      }
+      if (pos.stopLoss && pos.stopLoss > 0) {
+        lines.push({
+          price: pos.stopLoss,
+          color: '#ef5350',
+          title: '模拟止损',
+          dashed: true,
+        });
+      }
+    }
+    return lines;
+  }, [market, paperAccount.positions, symbol]);
+
+  const handlePaperOrder = useCallback(
+    (params: {
+      side: 'long' | 'short';
+      notionalUsd: number;
+      stopLossPct: number;
+      takeProfitPct: number;
+      source?: 'manual' | 'strategy';
+      reason?: string;
+    }) => {
+      const px = activeLivePrice;
+      if (!Number.isFinite(px) || px <= 0) {
+        showQuickToast('暂无实时报价，无法下单', undefined, 'alert');
+        return;
+      }
+      const feeRate = Math.max(0, strategyConfig.feeBps) / 10000;
+      const budget = Math.min(params.notionalUsd, paperAccount.cash);
+      if (budget < 10) {
+        showQuickToast('模拟盘可用现金不足', undefined, 'alert');
+        return;
+      }
+      const notional = budget / (1 + feeRate);
+      const fee = notional * feeRate;
+      const qty = notional / px;
+      const stopLoss =
+        params.stopLossPct > 0
+          ? params.side === 'long'
+            ? px * (1 - params.stopLossPct / 100)
+            : px * (1 + params.stopLossPct / 100)
+          : undefined;
+      const takeProfit =
+        params.takeProfitPct > 0
+          ? params.side === 'long'
+            ? px * (1 + params.takeProfitPct / 100)
+            : px * (1 - params.takeProfitPct / 100)
+          : undefined;
+
+      const pos: PaperPosition = {
+        id: `pp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        symbol,
+        market,
+        side: params.side,
+        qty,
+        entryPrice: px,
+        stopLoss,
+        takeProfit,
+        openedAt: Date.now(),
+        source: params.source ?? 'manual',
+      };
+
+      const openRecord: PaperTradeRecord = {
+        id: `ph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        symbol,
+        market,
+        action: params.side === 'long' ? 'open_long' : 'open_short',
+        price: px,
+        qty,
+        notional,
+        fee,
+        reason: params.reason ?? (params.source === 'strategy' ? '策略自动开仓' : '手动市价开仓'),
+        timestamp: Date.now(),
+      };
+
+      const nextAccount: PaperAccountState = {
+        ...paperAccount,
+        cash: paperAccount.cash - (notional + fee),
+        totalFees: paperAccount.totalFees + fee,
+        positions: [pos, ...paperAccount.positions],
+        history: [openRecord, ...paperAccount.history].slice(0, 150),
+      };
+
+      handleUpdateSettings({ paperAccount: nextAccount });
+      const info = getSymbolInfo(symbol, market);
+      showQuickToast(
+        `模拟盘已${params.side === 'long' ? '买入做多' : '卖出做空'} ${info.displayCode}`,
+        `成交价 ${formatPrice(px, info.pricePrecision)} · 金额 $${notional.toFixed(0)}`
+      );
+    },
+    [
+      activeLivePrice,
+      handleUpdateSettings,
+      market,
+      paperAccount,
+      showQuickToast,
+      strategyConfig.feeBps,
+      symbol,
+    ]
+  );
+
+  const handleClosePaperPosition = useCallback(
+    (posId: string, reason = '手动市价平仓') => {
+      const target = paperAccount.positions.find((p) => p.id === posId);
+      if (!target) return;
+      const livePx =
+        tickers[target.symbol]?.price ??
+        (target.symbol === symbol && activeLivePrice > 0 ? activeLivePrice : target.entryPrice);
+      const feeRate = Math.max(0, strategyConfig.feeBps) / 10000;
+      const costBasis = target.entryPrice * target.qty;
+      const exitNotional = livePx * target.qty;
+      const fee = exitNotional * feeRate;
+      const grossPnl =
+        target.side === 'long'
+          ? (livePx - target.entryPrice) * target.qty
+          : (target.entryPrice - livePx) * target.qty;
+      const netPnl = grossPnl - fee;
+      const pnlPct = costBasis > 0 ? (netPnl / costBasis) * 100 : 0;
+
+      const closeRecord: PaperTradeRecord = {
+        id: `ph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        symbol: target.symbol,
+        market: target.market,
+        action: target.side === 'long' ? 'close_long' : 'close_short',
+        price: livePx,
+        qty: target.qty,
+        notional: exitNotional,
+        fee,
+        pnl: netPnl,
+        pnlPct,
+        reason,
+        timestamp: Date.now(),
+      };
+
+      const nextAccount: PaperAccountState = {
+        ...paperAccount,
+        cash: paperAccount.cash + costBasis + grossPnl - fee,
+        realizedPnl: paperAccount.realizedPnl + netPnl,
+        totalFees: paperAccount.totalFees + fee,
+        positions: paperAccount.positions.filter((p) => p.id !== posId),
+        history: [closeRecord, ...paperAccount.history].slice(0, 150),
+      };
+
+      handleUpdateSettings({ paperAccount: nextAccount });
+      const info = getSymbolInfo(target.symbol, target.market);
+      showQuickToast(
+        `模拟盘已平仓 ${info.displayCode} (${reason})`,
+        `平仓价 ${formatPrice(livePx, info.pricePrecision)} · 盈亏 ${netPnl >= 0 ? '+' : '-'}$${Math.abs(
+          netPnl
+        ).toFixed(2)} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%)`,
+        netPnl >= 0 ? 'info' : 'alert',
+        4500
+      );
+    },
+    [
+      activeLivePrice,
+      handleUpdateSettings,
+      paperAccount,
+      showQuickToast,
+      strategyConfig.feeBps,
+      symbol,
+      tickers,
+    ]
+  );
+
+  const handleResetPaperAccount = useCallback(() => {
+    handleUpdateSettings({ paperAccount: { ...DEFAULT_PAPER_ACCOUNT } });
+    showQuickToast('模拟盘已重置为 $100,000.00 初始资金');
+  }, [handleUpdateSettings, showQuickToast]);
+
+  // Monitor open Paper positions for live Stop-Loss / Take-Profit execution
+  useEffect(() => {
+    if (paperAccount.positions.length === 0) return;
+    for (const pos of paperAccount.positions) {
+      const livePx = tickers[pos.symbol]?.price;
+      if (!livePx || livePx <= 0) continue;
+      if (pos.side === 'long') {
+        if (pos.stopLoss && livePx <= pos.stopLoss) {
+          playNewsAlertSound();
+          handleClosePaperPosition(pos.id, '触发硬止损');
+          return;
+        }
+        if (pos.takeProfit && livePx >= pos.takeProfit) {
+          playNewsAlertSound();
+          handleClosePaperPosition(pos.id, '触发目标止盈');
+          return;
+        }
+      } else {
+        if (pos.stopLoss && livePx >= pos.stopLoss) {
+          playNewsAlertSound();
+          handleClosePaperPosition(pos.id, '触发空单止损');
+          return;
+        }
+        if (pos.takeProfit && livePx <= pos.takeProfit) {
+          playNewsAlertSound();
+          handleClosePaperPosition(pos.id, '触发空单止盈');
+          return;
+        }
+      }
+    }
+  }, [handleClosePaperPosition, paperAccount.positions, tickers]);
+
+  // Auto-Paper Strategy execution on live bar signal when toggled ON
+  useEffect(() => {
+    if (!autoPaperEnabled || candles.length < 10) return;
+    const lastBar = candles[candles.length - 1];
+    const sig = backtestResult.latestSignal;
+    if (sig === 'hold') return;
+
+    const barKey = `${market}:${symbol}:${timeframe}:${lastBar.time}:${sig}`;
+    if (lastAutoSignalKeyRef.current === barKey) return;
+    lastAutoSignalKeyRef.current = barKey;
+
+    const existingPos = paperAccount.positions.find(
+      (p) => p.symbol === symbol && p.market === market
+    );
+
+    if (sig === 'buy') {
+      if (existingPos && existingPos.side === 'short') {
+        handleClosePaperPosition(existingPos.id, '策略信号反手平空');
+      } else if (!existingPos && paperAccount.cash >= 100) {
+        const alloc = Math.min(
+          paperAccount.cash * Math.min(0.5, Math.max(0.1, strategyConfig.positionPct / 100)),
+          paperAccount.cash
+        );
+        handlePaperOrder({
+          side: 'long',
+          notionalUsd: alloc,
+          stopLossPct: strategyConfig.stopLossPct,
+          takeProfitPct: strategyConfig.takeProfitPct,
+          source: 'strategy',
+          reason: `策略自动买入 (${strategyConfig.strategyId})`,
+        });
+      }
+    } else if (sig === 'sell') {
+      if (existingPos && existingPos.side === 'long') {
+        handleClosePaperPosition(existingPos.id, '策略信号自动平多');
+      } else if (!existingPos && strategyConfig.allowShort && paperAccount.cash >= 100) {
+        const alloc = Math.min(
+          paperAccount.cash * Math.min(0.5, Math.max(0.1, strategyConfig.positionPct / 100)),
+          paperAccount.cash
+        );
+        handlePaperOrder({
+          side: 'short',
+          notionalUsd: alloc,
+          stopLossPct: strategyConfig.stopLossPct,
+          takeProfitPct: strategyConfig.takeProfitPct,
+          source: 'strategy',
+          reason: `策略自动做空 (${strategyConfig.strategyId})`,
+        });
+      }
+    }
+  }, [
+    autoPaperEnabled,
+    backtestResult.latestSignal,
+    candles,
+    handleClosePaperPosition,
+    handlePaperOrder,
+    market,
+    paperAccount.cash,
+    paperAccount.positions,
+    strategyConfig.allowShort,
+    strategyConfig.positionPct,
+    strategyConfig.stopLossPct,
+    strategyConfig.strategyId,
+    strategyConfig.takeProfitPct,
+    symbol,
+    timeframe,
+  ]);
+
+  const handleToggleQuantTab = useCallback(
+    (targetTab: QuantDrawerTab) => {
+      setQuantOpen((prevOpen) => {
+        if (prevOpen && quantTab === targetTab) return false;
+        setQuantTab(targetTab);
+        return true;
+      });
+    },
+    [quantTab]
+  );
+
   const handleChartContextMenu = useCallback(
     (payload: ChartContextMenuPayload) => {
       const info = getSymbolInfo(symbol, market);
@@ -1531,6 +1878,15 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
           label: `AI 深度诊断 ${info.displayCode}`,
           icon: <Sparkles size={14} />,
           onClick: () => setAiDeskOpen(true),
+        },
+        {
+          type: 'item',
+          label: '打开策略回测 / 模拟盘',
+          icon: <Activity size={14} />,
+          onClick: () => {
+            setQuantTab('backtest');
+            setQuantOpen(true);
+          },
         },
         {
           type: 'item',
@@ -1771,18 +2127,48 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
             magnetMode={magnetMode}
             drawings={currentDrawings}
             alerts={currentAlerts}
+            strategyMarkers={quantOpen && showMarkersOnChart ? backtestResult.markers : []}
+            positionLines={activePositionLines}
             onAddDrawing={handleAddDrawing}
             onToolComplete={handleToolComplete}
             onChartContextMenu={handleChartContextMenu}
             onRetry={handleRefresh}
           />
 
+          <QuantLabDrawer
+            open={quantOpen}
+            activeTab={quantTab}
+            symbol={symbol}
+            market={market}
+            timeframe={timeframe}
+            currentPrice={activeLivePrice}
+            tickers={tickers}
+            strategyConfig={strategyConfig}
+            backtestResult={backtestResult}
+            showMarkersOnChart={showMarkersOnChart}
+            paperAccount={paperAccount}
+            autoPaperEnabled={autoPaperEnabled}
+            onChangeTab={setQuantTab}
+            onClose={() => setQuantOpen(false)}
+            onUpdateStrategy={(patch) => setStrategyConfig((prev) => ({ ...prev, ...patch }))}
+            onToggleMarkersOnChart={() => setShowMarkersOnChart((v) => !v)}
+            onToggleAutoPaper={() => setAutoPaperEnabled((v) => !v)}
+            onPaperOrder={handlePaperOrder}
+            onClosePaperPosition={handleClosePaperPosition}
+            onResetPaperAccount={handleResetPaperAccount}
+            onSelectSymbol={handleSelectSymbol}
+          />
+
           <BottomBar
             priceScaleMode={priceScaleMode}
             autoScale={autoScale}
+            quantOpen={quantOpen}
+            quantTab={quantTab}
+            paperPositionCount={paperAccount.positions.length}
             onSelectRange={(bars) => chartRef.current?.setVisibleBars(bars)}
             onPriceScaleModeChange={setPriceScaleMode}
             onToggleAutoScale={() => setAutoScale((a) => !a)}
+            onToggleQuantTab={handleToggleQuantTab}
           />
         </main>
 

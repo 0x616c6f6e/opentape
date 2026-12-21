@@ -16,7 +16,9 @@ import {
   ISeriesApi,
   LineStyle,
   PriceScaleMode as LWPriceScaleMode,
+  SeriesMarker,
   SeriesType,
+  Time,
   UTCTimestamp,
 } from 'lightweight-charts';
 import {
@@ -44,6 +46,14 @@ import {
   calculateSMA,
   LinePoint,
 } from '../services/indicators';
+import { ChartSignalMarker } from '../services/quantEngine';
+
+export interface ChartPositionLine {
+  price: number;
+  title: string;
+  color: string;
+  dashed?: boolean;
+}
 
 export interface ChartCanvasHandle {
   updateRealtimeCandle: (candle: Candle) => void;
@@ -80,6 +90,8 @@ interface ChartCanvasProps {
   magnetMode: boolean;
   drawings: DrawingItem[];
   alerts: PriceAlert[];
+  strategyMarkers?: ChartSignalMarker[];
+  positionLines?: ChartPositionLine[];
   onAddDrawing: (item: DrawingItem) => void;
   onToolComplete: () => void;
   onChartContextMenu: (payload: ChartContextMenuPayload) => void;
@@ -158,6 +170,8 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(
       magnetMode,
       drawings,
       alerts,
+      strategyMarkers,
+      positionLines,
       onAddDrawing,
       onToolComplete,
       onChartContextMenu,
@@ -181,6 +195,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(
 
     const priceLinesRef = useRef<IPriceLine[]>([]);
     const alertLinesRef = useRef<IPriceLine[]>([]);
+    const positionLinesRef = useRef<IPriceLine[]>([]);
     const candlesRef = useRef<Candle[]>([]);
     const candleMapRef = useRef<Map<number, Candle>>(new Map());
     const indicatorMapsRef = useRef<{
@@ -490,6 +505,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(
         mainSeriesRef.current = null;
         priceLinesRef.current = [];
         alertLinesRef.current = [];
+        positionLinesRef.current = [];
       }
 
       const minMove = Math.pow(10, -info.pricePrecision);
@@ -697,6 +713,52 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(
         alertLinesRef.current.push(pl);
       }
     }, [alerts, chartType, colors, info.pricePrecision, showPriceLine]);
+
+    // Sync Paper Trading position lines (Entry, TP, SL) on mainSeries
+    useEffect(() => {
+      const main = mainSeriesRef.current;
+      if (!main) return;
+
+      for (const pl of positionLinesRef.current) {
+        try {
+          main.removePriceLine(pl);
+        } catch {
+          // ignore
+        }
+      }
+      positionLinesRef.current = [];
+
+      for (const line of positionLines ?? []) {
+        if (!Number.isFinite(line.price) || line.price <= 0) continue;
+        const pl = main.createPriceLine({
+          price: line.price,
+          color: line.color,
+          lineWidth: line.dashed ? 1 : 2,
+          lineStyle: line.dashed ? LineStyle.Dashed : LineStyle.Solid,
+          axisLabelVisible: true,
+          title: line.title,
+        });
+        positionLinesRef.current.push(pl);
+      }
+    }, [positionLines, chartType, colors, info.pricePrecision, showPriceLine]);
+
+    // Sync Quant Strategy backtest Buy/Sell signal markers on mainSeries
+    useEffect(() => {
+      const main = mainSeriesRef.current;
+      if (!main) return;
+      if (!strategyMarkers || strategyMarkers.length === 0 || candles.length === 0) {
+        main.setMarkers([]);
+        return;
+      }
+      const mapped: SeriesMarker<Time>[] = strategyMarkers.map((m) => ({
+        time: m.time as UTCTimestamp,
+        position: m.position,
+        shape: m.shape,
+        color: m.color,
+        text: m.text,
+      }));
+      main.setMarkers(mapped);
+    }, [strategyMarkers, candles, chartType, colors, info.pricePrecision, showPriceLine]);
 
     // Imperative handle for smooth real-time ticks & toolbar actions
     useImperativeHandle(

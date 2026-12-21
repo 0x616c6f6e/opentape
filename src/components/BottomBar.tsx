@@ -1,12 +1,17 @@
 import React, { useEffect, useState } from 'react';
+import { Activity, Wallet } from 'lucide-react';
 import { PriceScaleMode } from '../types/market';
 
 interface BottomBarProps {
   priceScaleMode: PriceScaleMode;
   autoScale: boolean;
+  quantOpen: boolean;
+  quantTab: 'backtest' | 'paper';
+  paperPositionCount: number;
   onSelectRange: (bars: number | 'all') => void;
   onPriceScaleModeChange: (mode: PriceScaleMode) => void;
   onToggleAutoScale: () => void;
+  onToggleQuantTab: (tab: 'backtest' | 'paper') => void;
 }
 
 const RANGE_PRESETS: { label: string; bars: number | 'all'; title: string }[] = [
@@ -19,9 +24,13 @@ const RANGE_PRESETS: { label: string; bars: number | 'all'; title: string }[] = 
 export const BottomBar: React.FC<BottomBarProps> = ({
   priceScaleMode,
   autoScale,
+  quantOpen,
+  quantTab,
+  paperPositionCount,
   onSelectRange,
   onPriceScaleModeChange,
   onToggleAutoScale,
+  onToggleQuantTab,
 }) => {
   const [clock, setClock] = useState<string>('');
 
@@ -51,6 +60,30 @@ export const BottomBar: React.FC<BottomBarProps> = ({
             {preset.label}
           </button>
         ))}
+        <div className="tv-divider-v" style={{ height: 14, margin: '0 4px' }} />
+        <button
+          className={`tv-range-btn tv-quant-trigger ${
+            quantOpen && quantTab === 'backtest' ? 'active' : ''
+          }`}
+          onClick={() => onToggleQuantTab('backtest')}
+          title="打开 / 收起可视化策略回测器"
+        >
+          <Activity size={12} />
+          <span>策略回测</span>
+        </button>
+        <button
+          className={`tv-range-btn tv-quant-trigger ${
+            quantOpen && quantTab === 'paper' ? 'active' : ''
+          }`}
+          onClick={() => onToggleQuantTab('paper')}
+          title="打开 / 收起模拟盘 (Paper Trading)"
+        >
+          <Wallet size={12} />
+          <span>模拟盘</span>
+          {paperPositionCount > 0 && (
+            <span className="tv-quant-pos-count">{paperPositionCount}</span>
+          )}
+        </button>
       </div>
 
       <div className="tv-bottom-group">

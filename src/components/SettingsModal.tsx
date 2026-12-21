@@ -15,6 +15,7 @@ import {
 import {
   AI_PROVIDER_PRESETS,
   AI_TIERS,
+  AIProtocol,
   AIProviderPreset,
   AppSettings,
   DEFAULT_SETTINGS,
@@ -81,6 +82,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [activeModelSlot, setActiveModelSlot] = useState<
     'aiModelFast' | 'aiModelStandard' | 'aiModelDeep' | 'aiModelFlagship' | 'aiModelTranslator'
   >('aiModelStandard');
+  const [slotTestStatus, setSlotTestStatus] = useState<
+    Record<string, { testing?: boolean; ok?: boolean; text?: string }>
+  >({});
   const [jevTesting, setJevTesting] = useState(false);
   const [jevTestMsg, setJevTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -102,6 +106,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTestError(null);
       setAiTestMsg(null);
       setFetchedModels([]);
+      setSlotTestStatus({});
       setJevTestMsg(null);
       setSavedNotice(null);
       setSaveError(null);
@@ -193,12 +198,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const meta = AI_PROVIDER_PRESETS[presetId];
     setAiTestMsg(null);
     setFetchedModels([]);
+    setSlotTestStatus({});
     onUpdate({
       aiProvider: presetId,
+      aiProtocol: 'auto',
       aiBaseUrl: meta.defaultBaseUrl,
       aiModel: meta.tierDefaults.aiModelStandard,
       ...meta.tierDefaults,
     });
+  };
+
+  const handleTestModelSlot = async (slotKey: string, modelName: string) => {
+    const targetModel = modelName.trim();
+    if (!targetModel) return;
+    setSlotTestStatus((prev) => ({ ...prev, [slotKey]: { testing: true } }));
+    try {
+      const res = await testAIConnection({
+        aiBaseUrl: settings.aiBaseUrl,
+        aiModel: targetModel,
+        aiApiKey: drafts.aiApiKey.trim(),
+        aiProtocol: settings.aiProtocol,
+      });
+      setSlotTestStatus((prev) => ({
+        ...prev,
+        [slotKey]: { testing: false, ok: true, text: `✓ ${res.ms}ms` },
+      }));
+    } catch (err) {
+      setSlotTestStatus((prev) => ({
+        ...prev,
+        [slotKey]: {
+          testing: false,
+          ok: false,
+          text: err instanceof Error ? err.message : '测试失败',
+        },
+      }));
+    }
   };
 
   const handleFetchModels = async () => {
@@ -228,6 +262,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         aiBaseUrl: settings.aiBaseUrl,
         aiModel: settings.aiModelStandard || settings.aiModel,
         aiApiKey: drafts.aiApiKey.trim(),
+        aiProtocol: settings.aiProtocol,
       });
       setAiTestMsg({ ok: true, text: `连通成功 · L2 模型 ${res.model} (${res.ms}ms)` });
     } catch (err) {
@@ -884,6 +919,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {AI_TIERS.map((tier) => {
                       const val = settings[tier.settingKey];
                       const isFocused = activeModelSlot === tier.settingKey;
+                      const st = slotTestStatus[tier.settingKey];
                       return (
                         <div
                           key={tier.id}
@@ -894,20 +930,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <span className="tv-tier-slot-badge">{tier.shortLabel}</span>
                             <span className="tv-tier-slot-desc">{tier.desc}</span>
                           </div>
-                          <input
-                            className="tv-input"
-                            style={{ height: 30, marginTop: 4 }}
-                            value={val}
-                            onFocus={() => setActiveModelSlot(tier.settingKey)}
-                            onChange={(e) => {
-                              const nextVal = e.target.value;
-                              onUpdate(
-                                tier.settingKey === 'aiModelStandard'
-                                  ? { aiModelStandard: nextVal, aiModel: nextVal }
-                                  : { [tier.settingKey]: nextVal }
-                              );
-                            }}
-                          />
+                          <div style={{ display: 'flex', gap: 6, marginTop: 5 }}>
+                            <input
+                              className="tv-input"
+                              style={{ height: 30 }}
+                              value={val}
+                              onFocus={() => setActiveModelSlot(tier.settingKey)}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                onUpdate(
+                                  tier.settingKey === 'aiModelStandard'
+                                    ? { aiModelStandard: nextVal, aiModel: nextVal }
+                                    : { [tier.settingKey]: nextVal }
+                                );
+                              }}
+                            />
+                            <button
+                              className="tv-btn active"
+                              style={{ height: 30, padding: '0 10px', fontSize: 11.5 }}
+                              disabled={Boolean(st?.testing) || !val.trim()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleTestModelSlot(tier.settingKey, val);
+                              }}
+                            >
+                              {st?.testing ? '测中' : '测试'}
+                            </button>
+                          </div>
+                          {st?.text && (
+                            <div
+                              style={{
+                                marginTop: 4,
+                                fontSize: 11,
+                                color: st.ok ? '#26a69a' : '#ef5350',
+                                wordBreak: 'break-word',
+                              }}
+                            >
+                              {st.text}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -924,13 +985,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           专职将英文推理结果精准译为中文财经术语（推荐便宜快速的轻量档）
                         </span>
                       </div>
-                      <input
-                        className="tv-input"
-                        style={{ height: 30, marginTop: 4 }}
-                        value={settings.aiModelTranslator}
-                        onFocus={() => setActiveModelSlot('aiModelTranslator')}
-                        onChange={(e) => onUpdate({ aiModelTranslator: e.target.value })}
-                      />
+                      <div style={{ display: 'flex', gap: 6, marginTop: 5 }}>
+                        <input
+                          className="tv-input"
+                          style={{ height: 30 }}
+                          value={settings.aiModelTranslator}
+                          onFocus={() => setActiveModelSlot('aiModelTranslator')}
+                          onChange={(e) => onUpdate({ aiModelTranslator: e.target.value })}
+                        />
+                        <button
+                          className="tv-btn active"
+                          style={{ height: 30, padding: '0 10px', fontSize: 11.5 }}
+                          disabled={
+                            Boolean(slotTestStatus.aiModelTranslator?.testing) ||
+                            !settings.aiModelTranslator.trim()
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleTestModelSlot('aiModelTranslator', settings.aiModelTranslator);
+                          }}
+                        >
+                          {slotTestStatus.aiModelTranslator?.testing ? '测中' : '测试'}
+                        </button>
+                      </div>
+                      {slotTestStatus.aiModelTranslator?.text && (
+                        <div
+                          style={{
+                            marginTop: 4,
+                            fontSize: 11,
+                            color: slotTestStatus.aiModelTranslator.ok ? '#26a69a' : '#ef5350',
+                            wordBreak: 'break-word',
+                          }}
+                        >
+                          {slotTestStatus.aiModelTranslator.text}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -996,14 +1085,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="tv-setting-block">
-                  <div className="tv-setting-label">API Base URL</div>
+                  <div className="tv-setting-label">API Base URL（支持 OpenAI / sub2api / Claude / Gemini）</div>
                   <input
                     className="tv-input"
                     style={{ marginTop: 4 }}
                     value={settings.aiBaseUrl}
                     onChange={(e) => onUpdate({ aiBaseUrl: e.target.value })}
-                    placeholder="https://api.openai.com/v1"
+                    placeholder="https://your-sub2api.example.com/v1 或 https://api.openai.com/v1"
                   />
+                </div>
+
+                <div className="tv-setting-row">
+                  <div>
+                    <div className="tv-setting-label">接口兼容协议（sub2api 选「自动」即可）</div>
+                    <div className="tv-setting-desc">
+                      自动模式支持 Chat Completions、OpenAI Responses (含 SSE 流) 及 Claude Messages 自动回退
+                    </div>
+                  </div>
+                  <div className="tv-seg-group">
+                    {(
+                      [
+                        { id: 'auto', label: '自动' },
+                        { id: 'openai-chat', label: 'Chat' },
+                        { id: 'openai-responses', label: 'Responses' },
+                        { id: 'anthropic', label: 'Claude' },
+                      ] as Array<{ id: AIProtocol; label: string }>
+                    ).map((p) => (
+                      <button
+                        key={p.id}
+                        className={`tv-seg-btn ${settings.aiProtocol === p.id ? 'active' : ''}`}
+                        onClick={() => onUpdate({ aiProtocol: p.id })}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <div className="tv-setting-row">

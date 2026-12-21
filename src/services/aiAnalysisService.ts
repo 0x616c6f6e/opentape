@@ -49,7 +49,7 @@ export interface TieredAnalysisResult {
 
 export async function callAIChat(
   messages: AIChatMessage[],
-  config: { aiBaseUrl: string; aiApiKey?: string; aiModel: string },
+  config: { aiBaseUrl: string; aiApiKey?: string; aiModel: string; aiProtocol?: string },
   temperature = 0.25
 ): Promise<AIChatResponse> {
   const res = await fetch('/api/ai/chat', {
@@ -60,6 +60,7 @@ export async function callAIChat(
       baseUrl: config.aiBaseUrl,
       apiKey: config.aiApiKey ?? '',
       model: config.aiModel,
+      protocol: config.aiProtocol ?? 'auto',
       messages,
       temperature,
     }),
@@ -72,7 +73,7 @@ export async function callAIChat(
 }
 
 export async function testAIConnection(
-  settings: Pick<AppSettings, 'aiBaseUrl' | 'aiApiKey' | 'aiModel'>
+  settings: Pick<AppSettings, 'aiBaseUrl' | 'aiApiKey' | 'aiModel' | 'aiProtocol'>
 ): Promise<{ ok: true; ms: number; model: string }> {
   const res = await callAIChat(
     [{ role: 'user', content: 'Reply with OK only.' }],
@@ -142,6 +143,7 @@ export async function translateFinancialText(
       aiBaseUrl: settings.aiBaseUrl,
       aiApiKey: settings.aiApiKey,
       aiModel: translatorModel,
+      aiProtocol: settings.aiProtocol,
     },
     0.1
   );
@@ -183,7 +185,12 @@ export async function analyzeNewsWithAI(
           content: `标的：${article.symbol} (${article.market === 'us' ? '美股' : '加密货币'})\n来源：${article.source}\n标题：${article.title}\n摘要：${article.summary || '无'}`,
         },
       ],
-      { aiBaseUrl: settings.aiBaseUrl, aiApiKey: settings.aiApiKey, aiModel: reasoningModel },
+      {
+        aiBaseUrl: settings.aiBaseUrl,
+        aiApiKey: settings.aiApiKey,
+        aiModel: reasoningModel,
+        aiProtocol: settings.aiProtocol,
+      },
       0.15
     );
     const parsed = extractJsonObject(resp.content);
@@ -263,7 +270,12 @@ Summary: ${article.summary || 'N/A'}`;
             content: JSON.stringify({ summary: enSummary, reason: enReason }),
           },
         ],
-        { aiBaseUrl: settings.aiBaseUrl, aiApiKey: settings.aiApiKey, aiModel: tModel },
+        {
+          aiBaseUrl: settings.aiBaseUrl,
+          aiApiKey: settings.aiApiKey,
+          aiModel: tModel,
+          aiProtocol: settings.aiProtocol,
+        },
         0.1
       );
       const tJson = extractJsonObject(transResp.content);
@@ -422,6 +434,7 @@ export async function runTieredDeskChat(params: {
       aiBaseUrl: settings.aiBaseUrl,
       aiApiKey: settings.aiApiKey,
       aiModel: reasoningModel,
+      aiProtocol: settings.aiProtocol,
     },
     temperature
   );

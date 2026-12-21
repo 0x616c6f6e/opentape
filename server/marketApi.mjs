@@ -1030,25 +1030,320 @@ export async function handleApiRequest(req, res) {
       return true;
     }
 
-    // Fetch live available models from configured OpenAI-compatible provider
+function normalizeApiBase(rawBase) {
+  let base = String(rawBase || '').trim().replace(/\/+$/, '');
+  if (!base) return '';
+  return base;
+}
+
+function buildApiEndpoint(rawBase, suffix) {
+  const base = normalizeApiBase(rawBase);
+  if (!base) return '';
+  // If user pasted a full endpoint path directly, strip known leaf paths first
+  const stripped = base.replace(/\/(chat\/completions|responses|messages|models)$/i, '');
+  if (/\/v\d+(beta)?(\/openai)?$/i.test(stripped)) {
+    return `${stripped}${suffix}`;
+  }
+  return `${stripped}/v1${suffix}`;
+}
+
+function parseSseResponsesText(rawText) {
+  let content = '';
+  let reasoning = '';
+  let model = '';
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) continue;
+    const dataStr = trimmed.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') continue;
+    try {
+      const evt = JSON.parse(dataStr);
+      if (evt?.response?.model) model = evt.response.model;
+      if (evt?.model) model = evt.model;
+      // OpenAI Responses streaming delta
+      if (evt?.type === 'response.output_text.delta' && typeof evt.delta === 'string') {
+        content += evt.delta;
+      } else if (
+        evt?.type === 'response.reasoning_summary_text.delta' &&
+        typeof evt.delta === 'string'
+      ) {
+        reasoning += evt.delta;
+      } else if (evt?.type === 'response.completed' && evt?.response) {
+        const extracted = extractResponsesOutput(evt.response);
+        if (extracted.content) content = extracted.content;
+        if (extracted.reasoning) reasoning = extracted.reasoning;
+      } else if (evt?.choices?.[0]?.delta?.content) {
+        // OpenAI Chat Completions streaming fallback
+        content += evt.choices[0].delta.content;
+      } else if (evt?.choices?.[0]?.delta?.reasoning_content) {
+        reasoning += evt.choices[0].delta.reasoning_content;
+      } else if (evt?.type === 'content_block_delta') {
+        // Anthropic SSE streaming fallback
+        if (evt?.delta?.type === 'text_delta' && typeof evt.delta.text === 'string') {
+          content += evt.delta.text;
+        } else if (evt?.delta?.type === 'thinking_delta' && typeof evt.delta.thinking === 'string') {
+          reasoning += evt.delta.thinking;
+        }
+      }
+    } catch {
+      // ignore non-JSON SSE lines
+    }
+  }
+  return { content, reasoning, model };
+}
+
+function extractResponsesOutput(parsed) {
+  let content = '';
+  let reasoning = '';
+  if (typeof parsed?.output_text === 'string' && parsed.output_text) {
+    content = parsed.output_text;
+  }
+  if (Array.isArray(parsed?.output)) {
+    const textParts = [];
+    const reasonParts = [];
+    for (const item of parsed.output) {
+      if (item?.type === 'reasoning' && Array.isArray(item.summary)) {
+        for (const s of item.summary) {
+          if (typeof s?.text === 'string') reasonParts.push(s.text);
+        }
+      }
+      if (Array.isArray(item?.content)) {
+        for (const part of item.content) {
+          if (
+            (part?.type === 'output_text' || part?.type === 'text') &&
+            typeof part?.text === 'string'
+          ) {
+            textParts.push(part.text);
+          }
+        }
+      }
+    }
+    if (!content && textParts.length > 0) content = textParts.join('\n');
+    if (reasonParts.length > 0) reasoning = reasonParts.join('\n');
+  }
+  return { content, reasoning };
+}
+
+function extractUpstreamErrorMessage(upstream) {
+  let parsedResp = {};
+  try {
+    parsedResp = JSON.parse(upstream.text);
+  } catch {
+    // raw text
+  }
+  const errNode = Array.isArray(parsedResp) ? parsedResp[0] : parsedResp;
+  return (
+    errNode?.error?.message ??
+    (typeof errNode?.message === 'string' ? errNode.message : undefined) ??
+    (typeof errNode?.detail === 'string' ? errNode.detail : undefined) ??
+    upstream.text.slice(0, 320) ??
+    `HTTP ${upstream.status}`
+  );
+}
+
+async function executeResponsesApiCall(baseUrl, apiKey, model, messages, userProxy) {
+  const endpoint = baseUrl.endsWith('/responses')
+    ? baseUrl
+    : buildApiEndpoint(baseUrl, '/responses');
+  const headers = {};
+  if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+
+  const systemParts = [];
+  const inputItems = [];
+  for (const m of messages) {
+    if (m.role === 'system') {
+      systemParts.push(String(m.content || ''));
+    } else {
+      inputItems.push({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m.content || ''),
+      });
+    }
+  }
+
+  const payload = {
+    model,
+    input: inputItems,
+    ...(systemParts.length > 0 ? { instructions: systemParts.join('\n\n') } : {}),
+  };
+
+  let upstream = await safePostJson(endpoint, payload, headers, {
+    proxyCfg: userProxy,
+    timeoutMs: 90000,
+  });
+
+  // Some sub2api / Codex gateways require stream: true on /v1/responses
+  if (upstream.status === 400 && /stream/i.test(upstream.text || '')) {
+    upstream = await safePostJson(
+      endpoint,
+      { ...payload, stream: true },
+      { ...headers, Accept: 'text/event-stream' },
+      { proxyCfg: userProxy, timeoutMs: 90000 }
+    );
+  }
+
+  if (upstream.status < 200 || upstream.status >= 300) {
+    return { ok: false, status: upstream.status, error: extractUpstreamErrorMessage(upstream) };
+  }
+
+  if (upstream.text.trimStart().startsWith('data:') || upstream.text.includes('\ndata:')) {
+    const sse = parseSseResponsesText(upstream.text);
+    return { ok: true, content: sse.content, reasoning: sse.reasoning, model: sse.model || model };
+  }
+
+  const parsed = JSON.parse(upstream.text || '{}');
+  const extracted = extractResponsesOutput(parsed);
+  return {
+    ok: true,
+    content: extracted.content,
+    reasoning: extracted.reasoning,
+    model: parsed.model ?? model,
+  };
+}
+
+async function executeAnthropicCall(baseUrl, apiKey, model, messages, temperature, userProxy) {
+  const endpoint = baseUrl.endsWith('/messages')
+    ? baseUrl
+    : buildApiEndpoint(baseUrl, '/messages');
+  const headers = {
+    'anthropic-version': '2023-06-01',
+  };
+  if (apiKey) {
+    headers['x-api-key'] = apiKey;
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+
+  const systemParts = [];
+  const anthMsgs = [];
+  for (const m of messages) {
+    if (m.role === 'system') {
+      systemParts.push(String(m.content || ''));
+    } else {
+      anthMsgs.push({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m.content || ''),
+      });
+    }
+  }
+
+  const payload = {
+    model,
+    max_tokens: 4096,
+    messages: anthMsgs,
+    ...(systemParts.length > 0 ? { system: systemParts.join('\n\n') } : {}),
+    ...(typeof temperature === 'number' ? { temperature } : {}),
+  };
+
+  let upstream = await safePostJson(endpoint, payload, headers, {
+    proxyCfg: userProxy,
+    timeoutMs: 90000,
+  });
+
+  if (upstream.status === 400 && typeof temperature === 'number' && /temperature/i.test(upstream.text || '')) {
+    const { temperature: _t, ...withoutTemp } = payload;
+    upstream = await safePostJson(endpoint, withoutTemp, headers, {
+      proxyCfg: userProxy,
+      timeoutMs: 90000,
+    });
+  }
+
+  if (upstream.status < 200 || upstream.status >= 300) {
+    return { ok: false, status: upstream.status, error: extractUpstreamErrorMessage(upstream) };
+  }
+
+  if (upstream.text.trimStart().startsWith('event:') || upstream.text.includes('\ndata:')) {
+    const sse = parseSseResponsesText(upstream.text);
+    return { ok: true, content: sse.content, reasoning: sse.reasoning, model: sse.model || model };
+  }
+
+  const parsed = JSON.parse(upstream.text || '{}');
+  const blocks = Array.isArray(parsed?.content) ? parsed.content : [];
+  const textParts = blocks
+    .filter((b) => b?.type === 'text' && typeof b?.text === 'string')
+    .map((b) => b.text);
+  const thinkParts = blocks
+    .filter((b) => b?.type === 'thinking' && typeof b?.thinking === 'string')
+    .map((b) => b.thinking);
+
+  return {
+    ok: true,
+    content: textParts.join('\n'),
+    reasoning: thinkParts.join('\n'),
+    model: parsed.model ?? model,
+  };
+}
+
+async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperature, userProxy) {
+  const endpoint = baseUrl.endsWith('/chat/completions')
+    ? baseUrl
+    : buildApiEndpoint(baseUrl, '/chat/completions');
+
+  const headers = {};
+  if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+
+  const basePayload = { model, messages };
+  const payloadWithTemp =
+    typeof temperature === 'number' ? { ...basePayload, temperature } : basePayload;
+
+  let upstream = await safePostJson(endpoint, payloadWithTemp, headers, {
+    proxyCfg: userProxy,
+    timeoutMs: 90000,
+  });
+
+  if (
+    upstream.status === 400 &&
+    typeof temperature === 'number' &&
+    /temperature/i.test(upstream.text || '')
+  ) {
+    upstream = await safePostJson(endpoint, basePayload, headers, {
+      proxyCfg: userProxy,
+      timeoutMs: 90000,
+    });
+  }
+
+  if (upstream.status < 200 || upstream.status >= 300) {
+    return {
+      ok: false,
+      status: upstream.status,
+      error: extractUpstreamErrorMessage(upstream),
+      rawText: upstream.text,
+    };
+  }
+
+  if (upstream.text.trimStart().startsWith('data:') || upstream.text.includes('\ndata:')) {
+    const sse = parseSseResponsesText(upstream.text);
+    return { ok: true, content: sse.content, reasoning: sse.reasoning, model: sse.model || model };
+  }
+
+  const parsed = JSON.parse(upstream.text || '{}');
+  return {
+    ok: true,
+    content: parsed?.choices?.[0]?.message?.content ?? '',
+    reasoning: parsed?.choices?.[0]?.message?.reasoning_content ?? '',
+    model: parsed.model ?? model,
+  };
+}
+
+    // Fetch live available models from configured OpenAI / sub2api / Claude gateway
     if (parsed.pathname === '/api/ai/models' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
-      const baseUrl = String(body.baseUrl || vault.preferences.aiBaseUrl || '')
-        .trim()
-        .replace(/\/+$/, '');
+      const baseUrl = normalizeApiBase(body.baseUrl || vault.preferences.aiBaseUrl || '');
       const apiKey = String(body.apiKey || vault.secrets.aiApiKey || '').trim();
       if (!baseUrl) {
         sendJson(400, { error: '请先填写 API Base URL' });
         return true;
       }
 
-      const endpoint = baseUrl.endsWith('/chat/completions')
-        ? baseUrl.replace(/\/chat\/completions$/, '/models')
-        : `${baseUrl}/models`;
+      const endpoint = baseUrl.endsWith('/models')
+        ? baseUrl
+        : buildApiEndpoint(baseUrl, '/models');
 
-      const headers = { Accept: 'application/json' };
-      if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+      const headers = { Accept: 'application/json', 'anthropic-version': '2023-06-01' };
+      if (apiKey) {
+        headers['Authorization'] = `Bearer ${apiKey}`;
+        headers['x-api-key'] = apiKey;
+      }
 
       const text = await safeFetchText(endpoint, headers, {
         retries: 0,
@@ -1070,78 +1365,64 @@ export async function handleApiRequest(req, res) {
       return true;
     }
 
-    // OpenAI-compatible AI completion proxy — strictly uses THIS user's encrypted AI key & proxy
+    // Multi-protocol AI completion proxy (OpenAI Chat / OpenAI Responses / Anthropic Claude / sub2api auto)
     if (parsed.pathname === '/api/ai/chat' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
-      const baseUrl = String(body.baseUrl || vault.preferences.aiBaseUrl || '')
-        .trim()
-        .replace(/\/+$/, '');
+      const baseUrl = normalizeApiBase(body.baseUrl || vault.preferences.aiBaseUrl || '');
       const apiKey = String(body.apiKey || vault.secrets.aiApiKey || '').trim();
-      const model = String(body.model || vault.preferences.aiModel || '').trim();
+      const model = String(
+        body.model || vault.preferences.aiModelStandard || vault.preferences.aiModel || ''
+      ).trim();
+      const protocol = String(body.protocol || vault.preferences.aiProtocol || 'auto').trim();
       const messages = Array.isArray(body.messages) ? body.messages : [];
       const temperature = typeof body.temperature === 'number' ? body.temperature : 0.3;
 
       if (!baseUrl || !model || messages.length === 0) {
-        sendJson(400, { error: '请先在「设置 → AI 分析引擎」中保存你的 AI 配置与 Key' });
+        sendJson(400, { error: '请先在「设置 → AI 分析引擎」中保存你的 API 地址、模型与 Key' });
         return true;
       }
-
-      const endpoint = baseUrl.endsWith('/chat/completions')
-        ? baseUrl
-        : `${baseUrl}/chat/completions`;
-
-      const headers = {};
-      if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
       const t0 = Date.now();
-      const basePayload = { model, messages };
-      const payloadWithTemp =
-        typeof temperature === 'number' ? { ...basePayload, temperature } : basePayload;
+      let result;
 
-      let upstream = await safePostJson(endpoint, payloadWithTemp, headers, {
-        proxyCfg: userProxy,
-        timeoutMs: 90000,
-      });
-
-      // Auto-retry without temperature if a reasoning/flagship model rejects custom temperature
-      if (
-        upstream.status === 400 &&
-        typeof temperature === 'number' &&
-        /temperature/i.test(upstream.text || '')
-      ) {
-        upstream = await safePostJson(endpoint, basePayload, headers, {
-          proxyCfg: userProxy,
-          timeoutMs: 90000,
-        });
+      if (protocol === 'anthropic' || (protocol === 'auto' && (/^claude/i.test(model) || baseUrl.endsWith('/messages')))) {
+        result = await executeAnthropicCall(baseUrl, apiKey, model, messages, temperature, userProxy);
+        // In auto mode, if gateway proxies Claude via OpenAI /v1/chat/completions instead of /v1/messages, fall back smoothly
+        if (!result.ok && protocol === 'auto' && (result.status === 404 || result.status === 405)) {
+          result = await executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperature, userProxy);
+        }
+      } else if (protocol === 'openai-responses' || (protocol === 'auto' && baseUrl.endsWith('/responses'))) {
+        result = await executeResponsesApiCall(baseUrl, apiKey, model, messages, userProxy);
+      } else if (protocol === 'openai-chat') {
+        result = await executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperature, userProxy);
+      } else {
+        // auto: try /v1/chat/completions first, auto-fallback to /v1/responses for sub2api / Codex gateways
+        result = await executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperature, userProxy);
+        if (
+          !result.ok &&
+          (result.status === 404 ||
+            result.status === 405 ||
+            /\/responses|not supported in chat\/completions|use the responses api/i.test(
+              result.error || result.rawText || ''
+            ))
+        ) {
+          const fallback = await executeResponsesApiCall(baseUrl, apiKey, model, messages, userProxy);
+          if (fallback.ok) result = fallback;
+        }
       }
 
-      let parsedResp = {};
-      try {
-        parsedResp = JSON.parse(upstream.text);
-      } catch {
-        // keep raw
-      }
-
-      if (upstream.status < 200 || upstream.status >= 300) {
-        const errNode = Array.isArray(parsedResp) ? parsedResp[0] : parsedResp;
-        const errMsg =
-          errNode?.error?.message ??
-          (typeof errNode?.message === 'string' ? errNode.message : undefined) ??
-          upstream.text.slice(0, 300) ??
-          `HTTP ${upstream.status}`;
-        sendJson(upstream.status >= 400 ? upstream.status : 502, {
-          error: `AI 接口错误 (${upstream.status}): ${errMsg}`,
+      if (!result.ok) {
+        sendJson(result.status >= 400 ? result.status : 502, {
+          error: `AI 接口错误 (${result.status}): ${result.error}`,
         });
         return true;
       }
 
-      const content = parsedResp?.choices?.[0]?.message?.content ?? '';
-      const reasoning = parsedResp?.choices?.[0]?.message?.reasoning_content ?? '';
       sendJson(200, {
-        content,
-        reasoning,
-        model: parsedResp.model ?? model,
+        content: result.content,
+        reasoning: result.reasoning,
+        model: result.model,
         ms: Date.now() - t0,
       });
       return true;

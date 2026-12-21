@@ -101,6 +101,7 @@ function defaultVaultRecord(user) {
       usRefreshSeconds: 10,
       proxyEnabled: false,
       aiProvider: 'openai',
+      aiProtocol: 'auto',
       aiBaseUrl: 'https://api.openai.com/v1',
       aiModel: 'gpt-6.1-terra',
       aiModelFast: 'gpt-5.6-luna',

@@ -2,7 +2,8 @@ import { ThemeMode } from './market';
 import { USProvider } from '../services/usStockService';
 
 export type ColorScheme = 'green-up' | 'red-up';
-export type AIProviderPreset = 'deepseek' | 'gemini' | 'openai' | 'custom';
+export type AIProviderPreset = 'openai' | 'sub2api' | 'gemini' | 'deepseek' | 'custom';
+export type AIProtocol = 'auto' | 'openai-chat' | 'openai-responses' | 'anthropic';
 export type AITier = 'L1' | 'L2' | 'L3' | 'L4';
 
 export interface AITierMeta {
@@ -78,6 +79,22 @@ export const AI_PROVIDER_PRESETS: Record<AIProviderPreset, AIProviderMeta> = {
     models: ['gpt-5.6-luna', 'gpt-4.1-mini', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6-astra'],
     needsProxyHint: '国内网络建议在「行情与代理」中开启本地 HTTP 代理',
   },
+  sub2api: {
+    id: 'sub2api',
+    name: 'sub2api 网关',
+    tagline: '订阅转 API 网关 · 自动兼容 Chat / Responses / Claude 协议',
+    defaultBaseUrl: 'https://your-sub2api.example.com/v1',
+    defaultModel: 'gpt-5.4',
+    tierDefaults: {
+      aiModelFast: 'gpt-5.4-mini',
+      aiModelStandard: 'gpt-5.4',
+      aiModelDeep: 'claude-sonnet-4-5',
+      aiModelFlagship: 'claude-opus-4-5',
+      aiModelTranslator: 'gpt-5.4-mini',
+    },
+    models: ['gpt-5.4-mini', 'gpt-5.4', 'claude-sonnet-4-5', 'claude-opus-4-5', 'gemini-3.5-flash-lite'],
+    needsProxyHint: '填入你的 sub2api 地址（带不带 /v1 均可），点「拉取可用模型」自动获取你的分组模型',
+  },
   gemini: {
     id: 'gemini',
     name: 'Google Gemini',
@@ -139,6 +156,7 @@ export interface AppSettings {
   proxyUrl: string; // Never persisted in localStorage; encrypted per Google account on server
   // AI Analysis config (4-Tier Reasoning + Dedicated Translation Pipeline)
   aiProvider: AIProviderPreset;
+  aiProtocol: AIProtocol;
   aiBaseUrl: string;
   aiApiKey: string; // Never persisted in localStorage; encrypted per Google account on server
   aiModel: string; // Legacy fallback (synced with aiModelStandard)
@@ -172,6 +190,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   proxyEnabled: false,
   proxyUrl: '',
   aiProvider: 'openai',
+  aiProtocol: 'auto',
   aiBaseUrl: AI_PROVIDER_PRESETS.openai.defaultBaseUrl,
   aiApiKey: '',
   aiModel: AI_PROVIDER_PRESETS.openai.tierDefaults.aiModelStandard,

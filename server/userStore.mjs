@@ -153,6 +153,7 @@ function defaultVaultRecord(user) {
       showPriceLine: true,
       crosshairMagnet: false,
       usProvider: 'sina',
+      cryptoProvider: 'auto',
       usRefreshSeconds: 10,
       proxyEnabled: false,
       aiProvider: 'openai',

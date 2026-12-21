@@ -92,8 +92,8 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
             market: 'crypto',
             displayCode: `${normalizedCrypto.replace(/USDT$/, '')}/USDT`,
             quoteAsset: 'USDT',
-            name: `加载币安现货 ${normalizedCrypto}`,
-            exchange: 'Binance',
+            name: `加载加密货币现货 ${normalizedCrypto}`,
+            exchange: 'Crypto Spot',
             pricePrecision: 4,
           });
         }

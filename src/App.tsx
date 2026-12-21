@@ -51,11 +51,12 @@ import {
   saveLocalThemeHint,
 } from './types/settings';
 import {
-  fetchBinanceKlines,
-  fetchBinanceTickers,
-  subscribeBinanceKline,
-  subscribeBinanceMiniTickers,
-} from './services/binanceService';
+  CRYPTO_EXCHANGE_DISPLAY,
+  fetchCryptoKlines,
+  fetchCryptoTickers,
+  subscribeCryptoKline,
+  subscribeCryptoWatchlistTickers,
+} from './services/cryptoService';
 import {
   fetchUSStockKlines,
   fetchUSStockTickers,
@@ -778,13 +779,15 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         return;
       }
 
-      // Crypto via Binance live REST (+ optional proxy) & WebSocket
+      // Crypto via multi-exchange REST (OKX / Gate.io / Binance / Bybit + failover) & WebSocket
       try {
-        const liveData = await fetchBinanceKlines(symbol, timeframe, 400, settings.proxyEnabled);
+        const result = await fetchCryptoKlines(symbol, timeframe, 300, settings.cryptoProvider);
         if (cancelled) return;
+        const liveData = result.candles;
+        const exLabel = CRYPTO_EXCHANGE_DISPLAY[result.provider];
         setCandles(liveData);
         setLoading(false);
-        setActiveProviderLabel('币安实时 WebSocket');
+        setActiveProviderLabel(`${exLabel} 实时 WS`);
 
         const last = liveData[liveData.length - 1];
         if (last) {
@@ -809,9 +812,11 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
           });
         }
 
-        unsubscribe = subscribeBinanceKline(symbol, timeframe, {
-          onOpen: () => {
-            if (!cancelled) setConnectionStatus('live');
+        unsubscribe = subscribeCryptoKline(symbol, timeframe, result.provider, {
+          onOpen: (mode) => {
+            if (cancelled) return;
+            setConnectionStatus('live');
+            setActiveProviderLabel(mode === 'ws' ? `${exLabel} 实时 WS` : `${exLabel} 实时轮询`);
           },
           onCandle: (tickCandle) => {
             if (cancelled) return;
@@ -839,9 +844,9 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         setLoading(false);
         setConnectionStatus('error');
         setErrorMessage(
-          `无法连接币安公开行情接口（${
+          `无法连接加密货币行情接口（${
             err instanceof Error ? err.message : '网络错误'
-          }），可在右上角「设置 → 行情与代理」中配置本地 HTTP 代理。`
+          }），可在右上角「设置 → 行情与代理」切换 OKX / Gate.io / Bybit / 币安 或配置 HTTP 代理。`
         );
       }
     };
@@ -859,6 +864,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     symbol,
     timeframe,
     settings.usProvider,
+    settings.cryptoProvider,
     settings.usRefreshSeconds,
     settings.proxyEnabled,
     reloadNonce,
@@ -1026,18 +1032,18 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     });
   }, [allUsSymbols, settings.finnhubKey]);
 
-  // Unified Watchlist live quotes: Crypto
+  // Unified Watchlist live quotes: Crypto (OKX / Gate.io / Binance / Bybit)
   useEffect(() => {
     if (!vaultReady || allCryptoSymbols.length === 0) return;
     let cancelled = false;
     let cleanupWs: (() => void) | null = null;
     const symList = allCryptoSymbols.map((s) => s.symbol);
 
-    fetchBinanceTickers(symList, settings.proxyEnabled)
-      .then((liveTickers) => {
+    fetchCryptoTickers(symList, settings.cryptoProvider)
+      .then(({ tickers: liveTickers, provider: resolvedEx }) => {
         if (cancelled) return;
         setTickers((prev) => ({ ...prev, ...liveTickers }));
-        cleanupWs = subscribeBinanceMiniTickers(symList, (sym, partial) => {
+        cleanupWs = subscribeCryptoWatchlistTickers(symList, resolvedEx, (sym, partial) => {
           if (cancelled) return;
           setTickers((prev) => ({
             ...prev,
@@ -1065,7 +1071,14 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
       cancelled = true;
       cleanupWs?.();
     };
-  }, [vaultReady, vaultVersion, allCryptoSymbols, settings.proxyEnabled, reloadNonce]);
+  }, [
+    vaultReady,
+    vaultVersion,
+    allCryptoSymbols,
+    settings.cryptoProvider,
+    settings.proxyEnabled,
+    reloadNonce,
+  ]);
 
   const watchlistKeySet = useMemo(() => {
     const set = new Set<string>();

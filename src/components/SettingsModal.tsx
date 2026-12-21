@@ -32,6 +32,7 @@ import {
 } from '../types/settings';
 import { fetchAvailableAIModels, testAIConnection } from '../services/aiAnalysisService';
 import { testJevConnection } from '../services/jevService';
+import { CRYPTO_PROVIDER_LABELS, CryptoProvider } from '../services/cryptoService';
 import {
   testWebhookConnection,
   WEBHOOK_FORMAT_LABELS,
@@ -742,29 +743,54 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   {testResult && (
                     <div className="tv-probe-box tabular-nums">
-                      {(
-                        [
-                          { label: '新浪/腾讯美股', item: testResult.sina },
-                          { label: 'Yahoo Finance', item: testResult.yahoo },
-                          { label: 'Binance 币安', item: testResult.binance },
-                        ] as const
-                      ).map(({ label, item }) => (
-                        <div key={label} className="tv-probe-row">
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                            {item.ok ? (
-                              <CheckCircle2 size={14} style={{ color: '#26a69a' }} />
-                            ) : (
-                              <XCircle size={14} style={{ color: '#ef5350' }} />
-                            )}
-                            <span>{label}</span>
-                          </span>
-                          <span style={{ color: item.ok ? '#26a69a' : '#ef5350', fontSize: 11.5 }}>
-                            {item.ok ? `连通 (${item.ms}ms)` : item.error ?? '失败'}
-                          </span>
-                        </div>
-                      ))}
+                      {[
+                        { label: '新浪/腾讯美股', item: testResult.sina },
+                        { label: 'Yahoo Finance', item: testResult.yahoo },
+                        { label: 'OKX', item: testResult.okx },
+                        { label: 'Gate.io', item: testResult.gate },
+                        { label: 'Binance 币安', item: testResult.binance },
+                        { label: 'Bybit', item: testResult.bybit },
+                      ]
+                        .filter((row): row is { label: string; item: NonNullable<typeof row.item> } =>
+                          Boolean(row.item)
+                        )
+                        .map(({ label, item }) => (
+                          <div key={label} className="tv-probe-row">
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              {item.ok ? (
+                                <CheckCircle2 size={14} style={{ color: '#26a69a' }} />
+                              ) : (
+                                <XCircle size={14} style={{ color: '#ef5350' }} />
+                              )}
+                              <span>{label}</span>
+                            </span>
+                            <span style={{ color: item.ok ? '#26a69a' : '#ef5350', fontSize: 11.5 }}>
+                              {item.ok ? `连通 (${item.ms}ms)` : item.error ?? '失败'}
+                            </span>
+                          </div>
+                        ))}
                     </div>
                   )}
+                </div>
+
+                <div className="tv-setting-row">
+                  <div>
+                    <div className="tv-setting-label">加密货币优先数据源</div>
+                    <div className="tv-setting-desc">
+                      支持 OKX、Gate.io、币安、Bybit 实时行情与 WebSocket，优先源异常时自动回退
+                    </div>
+                  </div>
+                  <div className="tv-seg-group">
+                    {(['auto', 'okx', 'gate', 'binance', 'bybit'] as CryptoProvider[]).map((cp) => (
+                      <button
+                        key={cp}
+                        className={`tv-seg-btn ${settings.cryptoProvider === cp ? 'active' : ''}`}
+                        onClick={() => onUpdate({ cryptoProvider: cp })}
+                      >
+                        {CRYPTO_PROVIDER_LABELS[cp]}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <div className="tv-setting-row">

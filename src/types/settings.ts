@@ -1,5 +1,6 @@
 import { MarketType, ThemeMode } from './market';
 import { USProvider } from '../services/usStockService';
+import { CryptoProvider } from '../services/cryptoService';
 
 export type ColorScheme = 'green-up' | 'red-up';
 export type AIProviderPreset = 'openai' | 'sub2api' | 'gemini' | 'deepseek' | 'custom';
@@ -236,6 +237,7 @@ export interface AppSettings {
   showPriceLine: boolean;
   crosshairMagnet: boolean;
   usProvider: USProvider;
+  cryptoProvider: CryptoProvider;
   usRefreshSeconds: number; // 0 = manual only
   finnhubKey: string; // Never persisted in localStorage; encrypted per Google account on server
   proxyEnabled: boolean;
@@ -285,6 +287,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showPriceLine: true,
   crosshairMagnet: false,
   usProvider: 'sina',
+  cryptoProvider: 'auto',
   usRefreshSeconds: 10,
   finnhubKey: '',
   proxyEnabled: false,
@@ -546,6 +549,9 @@ export interface ProxyTestResult {
   sina: ProxyProbeItem;
   yahoo: ProxyProbeItem;
   binance: ProxyProbeItem;
+  okx?: ProxyProbeItem;
+  gate?: ProxyProbeItem;
+  bybit?: ProxyProbeItem;
 }
 
 export async function testProxyConnectivity(

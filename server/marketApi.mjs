@@ -1145,7 +1145,9 @@ async function executeResponsesApiCall(baseUrl, apiKey, model, messages, userPro
   const endpoint = baseUrl.endsWith('/responses')
     ? baseUrl
     : buildApiEndpoint(baseUrl, '/responses');
-  const headers = {};
+  const headers = {
+    Accept: 'text/event-stream, application/json',
+  };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
   const systemParts = [];
@@ -1154,17 +1156,29 @@ async function executeResponsesApiCall(baseUrl, apiKey, model, messages, userPro
     if (m.role === 'system') {
       systemParts.push(String(m.content || ''));
     } else {
+      const isAssistant = m.role === 'assistant';
       inputItems.push({
-        role: m.role === 'assistant' ? 'assistant' : 'user',
-        content: String(m.content || ''),
+        type: 'message',
+        role: isAssistant ? 'assistant' : 'user',
+        content: [
+          {
+            type: isAssistant ? 'output_text' : 'input_text',
+            text: String(m.content || ''),
+          },
+        ],
       });
     }
   }
 
+  // Exact OpenAI Codex wire_api="responses" payload (required by sub2api Codex & official Responses API)
   const payload = {
     model,
+    instructions:
+      systemParts.join('\n\n').trim() ||
+      'You are a helpful institutional financial analysis assistant.',
     input: inputItems,
-    ...(systemParts.length > 0 ? { instructions: systemParts.join('\n\n') } : {}),
+    store: false,
+    stream: true,
   };
 
   let upstream = await safePostJson(endpoint, payload, headers, {
@@ -1172,12 +1186,12 @@ async function executeResponsesApiCall(baseUrl, apiKey, model, messages, userPro
     timeoutMs: 90000,
   });
 
-  // Some sub2api / Codex gateways require stream: true on /v1/responses
+  // Fallback to non-streaming JSON if a gateway rejects stream:true
   if (upstream.status === 400 && /stream/i.test(upstream.text || '')) {
     upstream = await safePostJson(
       endpoint,
-      { ...payload, stream: true },
-      { ...headers, Accept: 'text/event-stream' },
+      { ...payload, stream: false },
+      { ...headers, Accept: 'application/json' },
       { proxyCfg: userProxy, timeoutMs: 90000 }
     );
   }
@@ -1186,7 +1200,8 @@ async function executeResponsesApiCall(baseUrl, apiKey, model, messages, userPro
     return { ok: false, status: upstream.status, error: extractUpstreamErrorMessage(upstream) };
   }
 
-  if (upstream.text.trimStart().startsWith('data:') || upstream.text.includes('\ndata:')) {
+  const trimmed = upstream.text.trimStart();
+  if (trimmed.startsWith('data:') || trimmed.startsWith('event:') || upstream.text.includes('\ndata:')) {
     const sse = parseSseResponsesText(upstream.text);
     return { ok: true, content: sse.content, reasoning: sse.reasoning, model: sse.model || model };
   }
@@ -1392,17 +1407,33 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
         if (!result.ok && protocol === 'auto' && (result.status === 404 || result.status === 405)) {
           result = await executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperature, userProxy);
         }
-      } else if (protocol === 'openai-responses' || (protocol === 'auto' && baseUrl.endsWith('/responses'))) {
+      } else if (
+        protocol === 'openai-responses' ||
+        (protocol === 'auto' && (baseUrl.endsWith('/responses') || /sub2api/i.test(baseUrl)))
+      ) {
         result = await executeResponsesApiCall(baseUrl, apiKey, model, messages, userProxy);
+        // In auto mode, if /v1/responses fails with 404/405, fall back to /v1/chat/completions
+        if (!result.ok && protocol === 'auto' && (result.status === 404 || result.status === 405)) {
+          const fallback = await executeOpenAIChatCall(
+            baseUrl,
+            apiKey,
+            model,
+            messages,
+            temperature,
+            userProxy
+          );
+          if (fallback.ok) result = fallback;
+        }
       } else if (protocol === 'openai-chat') {
         result = await executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperature, userProxy);
       } else {
-        // auto: try /v1/chat/completions first, auto-fallback to /v1/responses for sub2api / Codex gateways
+        // auto: try /v1/chat/completions first, auto-fallback to /v1/responses on 404/405/503 or explicit hint
         result = await executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperature, userProxy);
         if (
           !result.ok &&
           (result.status === 404 ||
             result.status === 405 ||
+            result.status === 503 ||
             /\/responses|not supported in chat\/completions|use the responses api/i.test(
               result.error || result.rawText || ''
             ))

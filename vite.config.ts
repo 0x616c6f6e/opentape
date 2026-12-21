@@ -1,4 +1,4 @@
-import { defineConfig, Plugin } from 'vite';
+import { defineConfig, loadEnv, Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 // @ts-expect-error Shared zero-dependency ESM handler used by both dev and Docker production server
 import { handleApiRequest } from './server/marketApi.mjs';
@@ -17,10 +17,19 @@ function marketApiPlugin(): Plugin {
   };
 }
 
-export default defineConfig({
-  plugins: [react(), marketApiPlugin()],
-  server: {
-    port: 5173,
-    host: '127.0.0.1',
-  },
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '');
+  for (const [k, v] of Object.entries(env)) {
+    if (process.env[k] === undefined) {
+      process.env[k] = v;
+    }
+  }
+
+  return {
+    plugins: [react(), marketApiPlugin()],
+    server: {
+      port: 5173,
+      host: '127.0.0.1',
+    },
+  };
 });

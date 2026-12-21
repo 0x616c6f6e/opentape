@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Search, Zap } from 'lucide-react';
+import { Plus, Search, X, Zap } from 'lucide-react';
 import {
   DEFAULT_CRYPTO_SYMBOLS,
   DEFAULT_US_SYMBOLS,
@@ -25,6 +25,8 @@ interface WatchlistPanelProps {
   jevScanning: boolean;
   onScanRegimes: (items: SymbolInfo[]) => void;
   onSelectSymbol: (symbol: string, market: MarketType) => void;
+  onOpenAddSymbol: () => void;
+  onRemoveSymbol: (item: SymbolInfo) => void;
   onRowContextMenu?: (e: React.MouseEvent, item: SymbolInfo) => void;
   onRestoreDefaults?: () => void;
 }
@@ -40,6 +42,8 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
   jevScanning,
   onScanRegimes,
   onSelectSymbol,
+  onOpenAddSymbol,
+  onRemoveSymbol,
   onRowContextMenu,
   onRestoreDefaults,
 }) => {
@@ -154,6 +158,18 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
         <div className={`tv-wl-chg tabular-nums ${t ? (up ? 'bg-up' : 'bg-down') : ''}`}>
           {t ? `${up ? '+' : ''}${t.changePercent24h.toFixed(2)}%` : '--'}
         </div>
+
+        <button
+          className="tv-wl-remove-btn"
+          title={`从自选移除 ${item.displayCode}`}
+          aria-label={`移除 ${item.displayCode}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onRemoveSymbol(item);
+          }}
+        >
+          <X size={13} />
+        </button>
       </div>
     );
   };
@@ -162,24 +178,34 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
     <aside className="tv-watchlist" aria-label="全球自选行情">
       <div className="tv-wl-header">
         <span className="tv-wl-title">自选行情</span>
-        <div className="tv-wl-filters">
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <div className="tv-wl-filters">
+            <button
+              className={`tv-wl-chip ${filter === 'all' ? 'active' : ''}`}
+              onClick={() => setFilter('all')}
+            >
+              全部
+            </button>
+            <button
+              className={`tv-wl-chip ${filter === 'us' ? 'active' : ''}`}
+              onClick={() => setFilter('us')}
+            >
+              美股
+            </button>
+            <button
+              className={`tv-wl-chip ${filter === 'crypto' ? 'active' : ''}`}
+              onClick={() => setFilter('crypto')}
+            >
+              加密
+            </button>
+          </div>
           <button
-            className={`tv-wl-chip ${filter === 'all' ? 'active' : ''}`}
-            onClick={() => setFilter('all')}
+            className="tv-wl-add-btn"
+            onClick={onOpenAddSymbol}
+            title="添加代码到自选行情"
+            aria-label="添加代码"
           >
-            全部
-          </button>
-          <button
-            className={`tv-wl-chip ${filter === 'us' ? 'active' : ''}`}
-            onClick={() => setFilter('us')}
-          >
-            美股
-          </button>
-          <button
-            className={`tv-wl-chip ${filter === 'crypto' ? 'active' : ''}`}
-            onClick={() => setFilter('crypto')}
-          >
-            加密
+            <Plus size={16} />
           </button>
         </div>
       </div>

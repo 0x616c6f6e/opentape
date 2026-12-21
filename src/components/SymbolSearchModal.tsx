@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Search, X } from 'lucide-react';
+import { Check, Plus, Search, X } from 'lucide-react';
 import {
   DEFAULT_CRYPTO_SYMBOLS,
   DEFAULT_US_SYMBOLS,
@@ -10,23 +10,30 @@ import {
 } from '../types/market';
 
 type SearchTab = 'all' | MarketType;
+export type SymbolSearchMode = 'switch' | 'add';
 
 interface SymbolSearchModalProps {
   open: boolean;
+  mode?: SymbolSearchMode;
   activeSymbol: string;
   activeMarket: MarketType;
+  watchlistKeys: Set<string>;
   tickers: Record<string, TickerData>;
   onClose: () => void;
   onSelect: (symbol: string, targetMarket: MarketType) => void;
+  onToggleWatchlist: (symbol: string, targetMarket: MarketType) => void;
 }
 
 export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
   open,
+  mode = 'switch',
   activeSymbol,
   activeMarket,
+  watchlistKeys,
   tickers,
   onClose,
   onSelect,
+  onToggleWatchlist,
 }) => {
   const [tab, setTab] = useState<SearchTab>('all');
   const [query, setQuery] = useState('');
@@ -112,14 +119,25 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
       e.preventDefault();
       setSelectedIdx((i) => Math.max(0, i - 1));
     } else if (e.key === 'Enter' && items[selectedIdx]) {
-      onSelect(items[selectedIdx].symbol, items[selectedIdx].market);
-      onClose();
+      const target = items[selectedIdx];
+      if (mode === 'add') {
+        onToggleWatchlist(target.symbol, target.market);
+      } else {
+        onSelect(target.symbol, target.market);
+        onClose();
+      }
     }
   };
 
   return (
     <div className="tv-modal-backdrop" onMouseDown={onClose}>
       <div className="tv-modal" onMouseDown={(e) => e.stopPropagation()} onKeyDown={handleKeyDown}>
+        {mode === 'add' && (
+          <div className="tv-modal-titlebar">
+            <span className="tv-modal-titletext">添加代码到自选行情</span>
+            <span className="tv-modal-titlesub">点击条目或 + 号可连续添加 / 移除，按 Esc 完成</span>
+          </div>
+        )}
         <div className="tv-modal-head">
           <Search size={18} style={{ color: 'var(--text-secondary)' }} />
           <input
@@ -127,7 +145,11 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
             className="tv-modal-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索任意美股或加密货币（如 NVDA、PLTR、BTC、ETH）..."
+            placeholder={
+              mode === 'add'
+                ? '输入任意美股或加密货币代码添加到自选（如 AAPL、PLTR、BTC、SOL）...'
+                : '搜索任意美股或加密货币（如 NVDA、PLTR、BTC、ETH）...'
+            }
           />
           <button className="tv-btn tv-btn-icon" onClick={onClose} title="关闭 (Esc)">
             <X size={16} />
@@ -160,14 +182,19 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
             const t = tickers[item.symbol];
             const up = (t?.changePercent24h ?? 0) >= 0;
             const isActive = item.symbol === activeSymbol && item.market === activeMarket;
+            const inWatchlist = watchlistKeys.has(`${item.market}:${item.symbol}`);
             return (
               <div
                 key={`${item.market}_${item.symbol}`}
                 className={`tv-modal-item ${idx === selectedIdx || isActive ? 'active' : ''}`}
                 onMouseEnter={() => setSelectedIdx(idx)}
                 onClick={() => {
-                  onSelect(item.symbol, item.market);
-                  onClose();
+                  if (mode === 'add') {
+                    onToggleWatchlist(item.symbol, item.market);
+                  } else {
+                    onSelect(item.symbol, item.market);
+                    onClose();
+                  }
                 }}
               >
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -191,21 +218,34 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
                   </span>
                 </div>
 
-                {t && (
-                  <div
-                    className="tabular-nums"
-                    style={{ display: 'flex', alignItems: 'center', gap: 10 }}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  {t && (
+                    <div
+                      className="tabular-nums"
+                      style={{ display: 'flex', alignItems: 'center', gap: 10 }}
+                    >
+                      <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                        {item.market === 'us' ? '$' : ''}
+                        {formatPrice(t.price, item.pricePrecision)}
+                      </span>
+                      <span className={`tv-wl-chg ${up ? 'bg-up' : 'bg-down'}`}>
+                        {up ? '+' : ''}
+                        {t.changePercent24h.toFixed(2)}%
+                      </span>
+                    </div>
+                  )}
+
+                  <button
+                    className={`tv-modal-wl-btn ${inWatchlist ? 'added' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleWatchlist(item.symbol, item.market);
+                    }}
+                    title={inWatchlist ? '已在自选（点击移除）' : '添加到自选行情'}
                   >
-                    <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                      {item.market === 'us' ? '$' : ''}
-                      {formatPrice(t.price, item.pricePrecision)}
-                    </span>
-                    <span className={`tv-wl-chg ${up ? 'bg-up' : 'bg-down'}`}>
-                      {up ? '+' : ''}
-                      {t.changePercent24h.toFixed(2)}%
-                    </span>
-                  </div>
-                )}
+                    {inWatchlist ? <Check size={14} /> : <Plus size={14} />}
+                  </button>
+                </div>
               </div>
             );
           })}

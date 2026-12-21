@@ -11,6 +11,7 @@ import {
   Magnet,
   Maximize2,
   Minus,
+  Plus,
   Radio,
   RefreshCw,
   Ruler,
@@ -67,7 +68,7 @@ import { ChartCanvas, ChartCanvasHandle, ChartContextMenuPayload } from './compo
 import { ContextMenu, ContextMenuEntry } from './components/ContextMenu';
 import { WatchlistPanel } from './components/WatchlistPanel';
 import { BottomBar } from './components/BottomBar';
-import { SymbolSearchModal } from './components/SymbolSearchModal';
+import { SymbolSearchModal, SymbolSearchMode } from './components/SymbolSearchModal';
 import { SettingsModal, SettingsTab } from './components/SettingsModal';
 import { NewsMonitorPanel } from './components/NewsMonitorPanel';
 import { AIDeskModal } from './components/AIDeskModal';
@@ -144,6 +145,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
   const [showWatchlist, setShowWatchlist] = useState<boolean>(true);
   const [rightTab, setRightTab] = useState<'watchlist' | 'news'>('watchlist');
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const [searchMode, setSearchMode] = useState<SymbolSearchMode>('switch');
 
   // Proactive target news monitoring state (synced per Google account)
   const [newsConfig, setNewsConfig] = useState<NewsMonitorConfig>(() => ({ ...DEFAULT_NEWS_CONFIG }));
@@ -190,6 +192,8 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     title: string;
     detail?: string;
     tone?: 'info' | 'alert';
+    actionLabel?: string;
+    onAction?: () => void;
   } | null>(null);
   const quickToastTimerRef = useRef<number | null>(null);
 
@@ -238,6 +242,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setSearchMode('switch');
         setSearchOpen((prev) => !prev);
       } else if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
@@ -383,8 +388,20 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
   );
 
   const showQuickToast = useCallback(
-    (title: string, detail?: string, tone: 'info' | 'alert' = 'info', durationMs = 3200) => {
-      setQuickToast({ title, detail, tone });
+    (
+      title: string,
+      detail?: string,
+      tone: 'info' | 'alert' = 'info',
+      durationMs = 3200,
+      action?: { label: string; onClick: () => void }
+    ) => {
+      setQuickToast({
+        title,
+        detail,
+        tone,
+        actionLabel: action?.label,
+        onAction: action?.onClick,
+      });
       if (quickToastTimerRef.current !== null) {
         window.clearTimeout(quickToastTimerRef.current);
       }
@@ -1046,38 +1063,48 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     };
   }, [vaultReady, vaultVersion, allCryptoSymbols, settings.proxyEnabled, reloadNonce]);
 
-  const handleSelectSymbol = useCallback(
+  const watchlistKeySet = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of allUsSymbols) set.add(`us:${s.symbol}`);
+    for (const s of allCryptoSymbols) set.add(`crypto:${s.symbol}`);
+    return set;
+  }, [allUsSymbols, allCryptoSymbols]);
+
+  const handleSelectSymbol = useCallback((nextSym: string, targetMarket: MarketType) => {
+    const normalized = nextSym.toUpperCase();
+    setActiveItem({ symbol: normalized, market: targetMarket });
+  }, []);
+
+  const handleAddToWatchlist = useCallback(
     (nextSym: string, targetMarket: MarketType) => {
       const normalized = nextSym.toUpperCase();
-      setActiveItem({ symbol: normalized, market: targetMarket });
-
       const key = `${targetMarket}:${normalized}`;
-      const patch: Partial<AppSettings> = {};
-      if (removedWatchlistKeys.includes(key)) {
-        patch.watchlistRemovedKeys = removedWatchlistKeys.filter((k) => k !== key);
-      }
-
+      const info = getSymbolInfo(normalized, targetMarket);
       const defaults = targetMarket === 'us' ? DEFAULT_US_SYMBOLS : DEFAULT_CRYPTO_SYMBOLS;
-      if (!defaults.some((s) => s.symbol === normalized)) {
+      const isDefault = defaults.some((s) => s.symbol === normalized);
+
+      const nextRemoved = removedWatchlistKeys.filter((k) => k !== key);
+      const existingSaved = settings.watchlistCustomItems ?? [];
+      let nextCustom = existingSaved;
+
+      if (!isDefault) {
         setCustomSymbols((prev) =>
           prev.some((s) => s.symbol === normalized && s.market === targetMarket)
             ? prev
-            : [...prev, getSymbolInfo(normalized, targetMarket)]
+            : [...prev, info]
         );
-        const existingSaved = settings.watchlistCustomItems ?? [];
         if (!existingSaved.some((x) => x.symbol === normalized && x.market === targetMarket)) {
-          patch.watchlistCustomItems = [
-            ...existingSaved,
-            { symbol: normalized, market: targetMarket },
-          ];
+          nextCustom = [...existingSaved, { symbol: normalized, market: targetMarket }];
         }
       }
 
-      if (Object.keys(patch).length > 0) {
-        handleUpdateSettings(patch);
-      }
+      handleUpdateSettings({
+        watchlistCustomItems: nextCustom,
+        watchlistRemovedKeys: nextRemoved,
+      });
+      showQuickToast(`已添加 ${info.displayCode} 到自选行情`);
     },
-    [handleUpdateSettings, removedWatchlistKeys, settings.watchlistCustomItems]
+    [handleUpdateSettings, removedWatchlistKeys, settings.watchlistCustomItems, showQuickToast]
   );
 
   const handleRemoveFromWatchlist = useCallback(
@@ -1100,12 +1127,33 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         watchlistCustomItems: nextCustom,
         watchlistRemovedKeys: nextRemoved,
       });
-      showQuickToast(
-        `已从自选行情移除 ${item.displayCode}`,
-        '按 Ctrl+K 搜索或右键菜单可随时恢复'
-      );
+      showQuickToast(`已从自选移除 ${item.displayCode}`, undefined, 'info', 4500, {
+        label: '撤销',
+        onClick: () => {
+          handleAddToWatchlist(item.symbol, item.market);
+        },
+      });
     },
-    [handleUpdateSettings, removedWatchlistKeys, settings.watchlistCustomItems, showQuickToast]
+    [
+      handleAddToWatchlist,
+      handleUpdateSettings,
+      removedWatchlistKeys,
+      settings.watchlistCustomItems,
+      showQuickToast,
+    ]
+  );
+
+  const handleToggleWatchlist = useCallback(
+    (nextSym: string, targetMarket: MarketType) => {
+      const normalized = nextSym.toUpperCase();
+      const key = `${targetMarket}:${normalized}`;
+      if (watchlistKeySet.has(key)) {
+        handleRemoveFromWatchlist(getSymbolInfo(normalized, targetMarket));
+      } else {
+        handleAddToWatchlist(normalized, targetMarket);
+      }
+    },
+    [handleAddToWatchlist, handleRemoveFromWatchlist, watchlistKeySet]
   );
 
   const handleRestoreDefaultWatchlist = useCallback(() => {
@@ -1447,6 +1495,20 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
           onClick: () => setAutoScale((a) => !a),
         },
         { type: 'divider' },
+        watchlistKeySet.has(`${market}:${symbol}`)
+          ? {
+              type: 'item',
+              label: `从自选行情移除 ${info.displayCode}`,
+              icon: <Trash2 size={14} />,
+              danger: true,
+              onClick: () => handleRemoveFromWatchlist(info),
+            }
+          : {
+              type: 'item',
+              label: `将 ${info.displayCode} 添加到自选行情`,
+              icon: <Plus size={14} />,
+              onClick: () => handleAddToWatchlist(symbol, market),
+            },
         {
           type: 'item',
           label: `AI 深度诊断 ${info.displayCode}`,
@@ -1483,16 +1545,19 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
       currentDrawings.length,
       handleAddDrawing,
       handleAddPriceAlert,
+      handleAddToWatchlist,
       handleClearDrawings,
       handleClearPriceAlerts,
       handleOpenSettings,
       handleRefresh,
+      handleRemoveFromWatchlist,
       magnetMode,
       market,
       priceScaleMode,
       showQuickToast,
       symbol,
       timeframe,
+      watchlistKeySet,
     ]
   );
 
@@ -1636,7 +1701,10 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         user={user}
         theme={settings.theme}
         showWatchlist={showWatchlist}
-        onOpenSymbolSearch={() => setSearchOpen(true)}
+        onOpenSymbolSearch={() => {
+          setSearchMode('switch');
+          setSearchOpen(true);
+        }}
         onOpenSettings={handleOpenSettings}
         onOpenNewsMonitor={handleOpenNewsMonitor}
         onOpenAIDesk={() => setAiDeskOpen(true)}
@@ -1736,6 +1804,11 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
                 jevScanning={jevScanningWatchlist}
                 onScanRegimes={handleJevScanWatchlist}
                 onSelectSymbol={handleSelectSymbol}
+                onOpenAddSymbol={() => {
+                  setSearchMode('add');
+                  setSearchOpen(true);
+                }}
+                onRemoveSymbol={handleRemoveFromWatchlist}
                 onRowContextMenu={handleWatchlistRowContextMenu}
                 onRestoreDefaults={handleRestoreDefaultWatchlist}
               />
@@ -1799,9 +1872,29 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
       )}
 
       {quickToast && (
-        <div className={`tv-quick-toast ${quickToast.tone === 'alert' ? 'alert' : ''}`}>
-          <div className="tv-quick-toast-title">{quickToast.title}</div>
-          {quickToast.detail && <div className="tv-quick-toast-detail">{quickToast.detail}</div>}
+        <div
+          className={`tv-quick-toast ${quickToast.tone === 'alert' ? 'alert' : ''} ${
+            quickToast.onAction ? 'interactive' : ''
+          }`}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <div>
+              <div className="tv-quick-toast-title">{quickToast.title}</div>
+              {quickToast.detail && <div className="tv-quick-toast-detail">{quickToast.detail}</div>}
+            </div>
+            {quickToast.actionLabel && quickToast.onAction && (
+              <button
+                className="tv-toast-action-btn"
+                onClick={() => {
+                  const fn = quickToast.onAction;
+                  setQuickToast(null);
+                  fn?.();
+                }}
+              >
+                {quickToast.actionLabel}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1816,11 +1909,14 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
 
       <SymbolSearchModal
         open={searchOpen}
+        mode={searchMode}
         activeSymbol={symbol}
         activeMarket={market}
+        watchlistKeys={watchlistKeySet}
         tickers={tickers}
         onClose={() => setSearchOpen(false)}
         onSelect={handleSelectSymbol}
+        onToggleWatchlist={handleToggleWatchlist}
       />
 
       <SettingsModal

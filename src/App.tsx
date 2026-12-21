@@ -107,8 +107,18 @@ import {
   PaperPosition,
   PaperTradeRecord,
   runBacktest,
+  STRATEGY_LIST,
   StrategyConfig,
 } from './services/quantEngine';
+import {
+  clearServerSignalEvents,
+  DaemonRuntimeStats,
+  fetchQuantDaemonState,
+  runServerTasksNow,
+  saveServerStrategyTasks,
+  ServerSignalEvent,
+  ServerStrategyTask,
+} from './services/quantDaemonService';
 import {
   JevNewsScore,
   JevRegimeSignal,
@@ -223,6 +233,10 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
   const [showMarkersOnChart, setShowMarkersOnChart] = useState<boolean>(true);
   const [autoPaperEnabled, setAutoPaperEnabled] = useState<boolean>(false);
   const lastAutoSignalKeyRef = useRef<string>('');
+  const [daemonStats, setDaemonStats] = useState<DaemonRuntimeStats | null>(null);
+  const [serverTasks, setServerTasks] = useState<ServerStrategyTask[]>([]);
+  const [serverEvents, setServerEvents] = useState<ServerSignalEvent[]>([]);
+  const [daemonBusy, setDaemonBusy] = useState<boolean>(false);
 
   const chartRef = useRef<ChartCanvasHandle>(null);
   const activeLastCandleRef = useRef<Candle | null>(null);
@@ -1689,6 +1703,148 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     [quantTab]
   );
 
+  // Sync 7x24 Server Daemon state on login & periodically when drawer is open
+  const refreshDaemonState = useCallback(async () => {
+    try {
+      const data = await fetchQuantDaemonState();
+      setDaemonStats(data.daemon);
+      setServerTasks(data.tasks);
+      setServerEvents(data.events);
+      if (data.paperAccount) {
+        setSettings((prev) => ({ ...prev, paperAccount: data.paperAccount! }));
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!vaultReady) return;
+    void refreshDaemonState();
+    const pollMs = quantOpen && quantTab === 'daemon' ? 12000 : 45000;
+    const id = window.setInterval(() => {
+      void refreshDaemonState();
+    }, pollMs);
+    return () => window.clearInterval(id);
+  }, [quantOpen, quantTab, refreshDaemonState, vaultReady]);
+
+  const handleDeployServerTask = useCallback(
+    async (opts: {
+      intervalSeconds: number;
+      pushWebhook: boolean;
+      autoPaper: boolean;
+      requireAiConfirm: boolean;
+    }) => {
+      const info = getSymbolInfo(symbol, market);
+      const stratMeta = STRATEGY_LIST.find((s) => s.id === strategyConfig.strategyId);
+      const newTask: ServerStrategyTask = {
+        id: `st_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: `${info.displayCode} ${stratMeta?.shortName ?? strategyConfig.strategyId}`,
+        symbol,
+        market,
+        timeframe,
+        enabled: true,
+        intervalSeconds: opts.intervalSeconds,
+        pushWebhook: opts.pushWebhook,
+        autoPaper: opts.autoPaper,
+        requireAiConfirm: opts.requireAiConfirm,
+        strategy: { ...strategyConfig },
+        createdAt: Date.now(),
+      };
+      setDaemonBusy(true);
+      try {
+        const saved = await saveServerStrategyTasks([newTask, ...serverTasks]);
+        setDaemonStats(saved.daemon);
+        setServerTasks(saved.tasks);
+        setServerEvents(saved.events);
+        showQuickToast(
+          `已部署 7×24 后台策略 · ${info.displayCode}`,
+          `每 ${opts.intervalSeconds}s 自动巡检，关闭网页后仍持续运行`
+        );
+      } catch (err) {
+        showQuickToast(
+          '部署后台策略失败',
+          err instanceof Error ? err.message : '请重试',
+          'alert'
+        );
+      } finally {
+        setDaemonBusy(false);
+      }
+    },
+    [market, serverTasks, showQuickToast, strategyConfig, symbol, timeframe]
+  );
+
+  const handleToggleServerTask = useCallback(
+    async (taskId: string) => {
+      const next = serverTasks.map((t) =>
+        t.id === taskId ? { ...t, enabled: !t.enabled } : t
+      );
+      setServerTasks(next);
+      try {
+        const saved = await saveServerStrategyTasks(next);
+        setDaemonStats(saved.daemon);
+        setServerTasks(saved.tasks);
+      } catch (err) {
+        showQuickToast('更新任务状态失败', err instanceof Error ? err.message : '', 'alert');
+      }
+    },
+    [serverTasks, showQuickToast]
+  );
+
+  const handleDeleteServerTask = useCallback(
+    async (taskId: string) => {
+      const next = serverTasks.filter((t) => t.id !== taskId);
+      setServerTasks(next);
+      try {
+        const saved = await saveServerStrategyTasks(next);
+        setDaemonStats(saved.daemon);
+        setServerTasks(saved.tasks);
+        showQuickToast('已删除后台策略任务');
+      } catch (err) {
+        showQuickToast('删除任务失败', err instanceof Error ? err.message : '', 'alert');
+      }
+    },
+    [serverTasks, showQuickToast]
+  );
+
+  const handleRunServerTasksNow = useCallback(
+    async (taskId?: string) => {
+      setDaemonBusy(true);
+      try {
+        const res = await runServerTasksNow(taskId || '');
+        setDaemonStats(res.daemon);
+        setServerTasks(res.tasks);
+        setServerEvents(res.events);
+        if (res.paperAccount) {
+          setSettings((prev) => ({ ...prev, paperAccount: res.paperAccount! }));
+        }
+        const okCount = res.results.filter((r) => r.ok).length;
+        const sigs = res.results.filter((r) => r.ok && r.signal && r.signal !== 'hold');
+        showQuickToast(
+          `7×24 后台巡检完成 (${okCount}/${res.results.length})`,
+          sigs.length > 0
+            ? `触发 ${sigs.length} 条信号：${sigs.map((s) => `${s.symbol} ${s.signal}`).join(', ')}`
+            : '当前最新 K 线均处于观望状态'
+        );
+      } catch (err) {
+        showQuickToast('巡检失败', err instanceof Error ? err.message : '', 'alert');
+      } finally {
+        setDaemonBusy(false);
+      }
+    },
+    [showQuickToast]
+  );
+
+  const handleClearServerEvents = useCallback(async () => {
+    try {
+      await clearServerSignalEvents();
+      setServerEvents([]);
+      showQuickToast('已清空后台触发日志');
+    } catch {
+      // ignore
+    }
+  }, [showQuickToast]);
+
   const handleChartContextMenu = useCallback(
     (payload: ChartContextMenuPayload) => {
       const info = getSymbolInfo(symbol, market);
@@ -2148,6 +2304,11 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
             showMarkersOnChart={showMarkersOnChart}
             paperAccount={paperAccount}
             autoPaperEnabled={autoPaperEnabled}
+            daemonStats={daemonStats}
+            serverTasks={serverTasks}
+            serverEvents={serverEvents}
+            daemonBusy={daemonBusy}
+            webhookConfigured={webhookConfigured}
             onChangeTab={setQuantTab}
             onClose={() => setQuantOpen(false)}
             onUpdateStrategy={(patch) => setStrategyConfig((prev) => ({ ...prev, ...patch }))}
@@ -2156,6 +2317,12 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
             onPaperOrder={handlePaperOrder}
             onClosePaperPosition={handleClosePaperPosition}
             onResetPaperAccount={handleResetPaperAccount}
+            onDeployServerTask={handleDeployServerTask}
+            onToggleServerTask={handleToggleServerTask}
+            onDeleteServerTask={handleDeleteServerTask}
+            onRunServerTasksNow={handleRunServerTasksNow}
+            onClearServerEvents={handleClearServerEvents}
+            onOpenWebhookSettings={() => handleOpenSettings('webhook')}
             onSelectSymbol={handleSelectSymbol}
           />
 
@@ -2165,6 +2332,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
             quantOpen={quantOpen}
             quantTab={quantTab}
             paperPositionCount={paperAccount.positions.length}
+            activeDaemonTaskCount={serverTasks.filter((t) => t.enabled).length}
             onSelectRange={(bars) => chartRef.current?.setVisibleBars(bars)}
             onPriceScaleModeChange={setPriceScaleMode}
             onToggleAutoScale={() => setAutoScale((a) => !a)}

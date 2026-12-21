@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { handleApiRequest } from './marketApi.mjs';
+import { ensureStrategyDaemonStarted, handleApiRequest } from './marketApi.mjs';
 import { checkVaultStorageWritable } from './userStore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -83,4 +83,5 @@ server.listen(PORT, HOST, () => {
   } else {
     console.error(`[OpenTape] WARNING: Vault directory NOT writable (${storage.dir}): ${storage.error}`);
   }
+  ensureStrategyDaemonStarted();
 });

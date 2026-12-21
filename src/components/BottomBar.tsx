@@ -1,17 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, Wallet } from 'lucide-react';
+import { Activity, Server, Wallet } from 'lucide-react';
 import { PriceScaleMode } from '../types/market';
 
 interface BottomBarProps {
   priceScaleMode: PriceScaleMode;
   autoScale: boolean;
   quantOpen: boolean;
-  quantTab: 'backtest' | 'paper';
+  quantTab: 'backtest' | 'paper' | 'daemon';
   paperPositionCount: number;
+  activeDaemonTaskCount: number;
   onSelectRange: (bars: number | 'all') => void;
   onPriceScaleModeChange: (mode: PriceScaleMode) => void;
   onToggleAutoScale: () => void;
-  onToggleQuantTab: (tab: 'backtest' | 'paper') => void;
+  onToggleQuantTab: (tab: 'backtest' | 'paper' | 'daemon') => void;
 }
 
 const RANGE_PRESETS: { label: string; bars: number | 'all'; title: string }[] = [
@@ -27,6 +28,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
   quantOpen,
   quantTab,
   paperPositionCount,
+  activeDaemonTaskCount,
   onSelectRange,
   onPriceScaleModeChange,
   onToggleAutoScale,
@@ -82,6 +84,19 @@ export const BottomBar: React.FC<BottomBarProps> = ({
           <span>模拟盘</span>
           {paperPositionCount > 0 && (
             <span className="tv-quant-pos-count">{paperPositionCount}</span>
+          )}
+        </button>
+        <button
+          className={`tv-range-btn tv-quant-trigger ${
+            quantOpen && quantTab === 'daemon' ? 'active' : ''
+          }`}
+          onClick={() => onToggleQuantTab('daemon')}
+          title="打开 / 收起服务端 7×24 后台策略监控与 Webhook 引擎"
+        >
+          <Server size={12} />
+          <span>7×24 后台</span>
+          {activeDaemonTaskCount > 0 && (
+            <span className="tv-dot live" style={{ width: 6, height: 6 }} />
           )}
         </button>
       </div>

@@ -1,12 +1,13 @@
 import { defineConfig, loadEnv, Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 // @ts-expect-error Shared zero-dependency ESM handler used by both dev and Docker production server
-import { handleApiRequest } from './server/marketApi.mjs';
+import { ensureStrategyDaemonStarted, handleApiRequest } from './server/marketApi.mjs';
 
 function marketApiPlugin(): Plugin {
   return {
     name: 'market-api-middleware',
     configureServer(server) {
+      ensureStrategyDaemonStarted();
       server.middlewares.use(async (req, res, next) => {
         const handled = await handleApiRequest(req, res);
         if (!handled) {

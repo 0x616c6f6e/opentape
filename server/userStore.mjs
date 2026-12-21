@@ -186,6 +186,8 @@ function defaultVaultRecord(user) {
       webhookPushOnPriceAlert: true,
     },
     newsConfig: null,
+    serverTasks: [],
+    serverEvents: [],
   };
 }
 
@@ -322,9 +324,37 @@ export function loadUserVault(user) {
         aiProviders: mergedProviders,
         aiModules: mergedModules,
       },
+      serverTasks: Array.isArray(decrypted.serverTasks) ? decrypted.serverTasks : [],
+      serverEvents: Array.isArray(decrypted.serverEvents) ? decrypted.serverEvents : [],
     };
   } catch {
     return fallback;
+  }
+}
+
+export function loadAllUserVaultsForDaemon() {
+  try {
+    if (!fs.existsSync(USERS_DIR)) return [];
+    const files = fs.readdirSync(USERS_DIR).filter((f) => f.endsWith('.vault.json'));
+    const list = [];
+    for (const file of files) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(USERS_DIR, file), 'utf8'));
+        const decrypted = decryptJson(raw);
+        if (!decrypted?.userId) continue;
+        const user = {
+          sub: String(decrypted.userId),
+          email: String(decrypted.email || ''),
+        };
+        const vault = loadUserVault(user);
+        list.push({ user, vault });
+      } catch {
+        // skip corrupted or foreign-key vault files
+      }
+    }
+    return list;
+  } catch {
+    return [];
   }
 }
 
@@ -381,6 +411,10 @@ export function updateUserVault(user, patch) {
     secrets: { ...current.secrets },
     newsConfig:
       patch.newsConfig !== undefined ? patch.newsConfig : current.newsConfig,
+    serverTasks:
+      Array.isArray(patch.serverTasks) ? patch.serverTasks : current.serverTasks || [],
+    serverEvents:
+      Array.isArray(patch.serverEvents) ? patch.serverEvents : current.serverEvents || [],
   };
 
   if (patch.secrets && typeof patch.secrets === 'object') {

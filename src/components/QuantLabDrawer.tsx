@@ -6,7 +6,11 @@ import {
   ChevronUp,
   Eye,
   EyeOff,
+  Play,
+  RefreshCw,
   RotateCcw,
+  Server,
+  Trash2,
   TrendingUp,
   Wallet,
   X,
@@ -26,8 +30,13 @@ import {
   StrategyConfig,
   StrategyId,
 } from '../services/quantEngine';
+import {
+  DaemonRuntimeStats,
+  ServerSignalEvent,
+  ServerStrategyTask,
+} from '../services/quantDaemonService';
 
-export type QuantDrawerTab = 'backtest' | 'paper';
+export type QuantDrawerTab = 'backtest' | 'paper' | 'daemon';
 
 interface QuantLabDrawerProps {
   open: boolean;
@@ -42,6 +51,11 @@ interface QuantLabDrawerProps {
   showMarkersOnChart: boolean;
   paperAccount: PaperAccountState;
   autoPaperEnabled: boolean;
+  daemonStats: DaemonRuntimeStats | null;
+  serverTasks: ServerStrategyTask[];
+  serverEvents: ServerSignalEvent[];
+  daemonBusy: boolean;
+  webhookConfigured: boolean;
   onChangeTab: (tab: QuantDrawerTab) => void;
   onClose: () => void;
   onUpdateStrategy: (patch: Partial<StrategyConfig>) => void;
@@ -55,6 +69,17 @@ interface QuantLabDrawerProps {
   }) => void;
   onClosePaperPosition: (posId: string, reason?: string) => void;
   onResetPaperAccount: () => void;
+  onDeployServerTask: (opts: {
+    intervalSeconds: number;
+    pushWebhook: boolean;
+    autoPaper: boolean;
+    requireAiConfirm: boolean;
+  }) => void;
+  onToggleServerTask: (taskId: string) => void;
+  onDeleteServerTask: (taskId: string) => void;
+  onRunServerTasksNow: (taskId?: string) => void;
+  onClearServerEvents: () => void;
+  onOpenWebhookSettings: () => void;
   onSelectSymbol: (symbol: string, market: MarketType) => void;
 }
 
@@ -85,6 +110,11 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   showMarkersOnChart,
   paperAccount,
   autoPaperEnabled,
+  daemonStats,
+  serverTasks,
+  serverEvents,
+  daemonBusy,
+  webhookConfigured,
   onChangeTab,
   onClose,
   onUpdateStrategy,
@@ -93,11 +123,22 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   onPaperOrder,
   onClosePaperPosition,
   onResetPaperAccount,
+  onDeployServerTask,
+  onToggleServerTask,
+  onDeleteServerTask,
+  onRunServerTasksNow,
+  onClearServerEvents,
+  onOpenWebhookSettings,
   onSelectSymbol,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const [btView, setBtView] = useState<'equity' | 'trades'>('equity');
   const [paperView, setPaperView] = useState<'positions' | 'history'>('positions');
+  const [daemonView, setDaemonView] = useState<'tasks' | 'events'>('tasks');
+  const [deployInterval, setDeployInterval] = useState<number>(60);
+  const [deployWebhook, setDeployWebhook] = useState<boolean>(true);
+  const [deployPaper, setDeployPaper] = useState<boolean>(true);
+  const [deployAiConfirm, setDeployAiConfirm] = useState<boolean>(false);
   const [orderSide, setOrderSide] = useState<'long' | 'short'>('long');
   const [orderUsd, setOrderUsd] = useState<string>('10000');
   const [orderSlPct, setOrderSlPct] = useState<string>('3');
@@ -210,6 +251,17 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               {paperStats.totalReturnPct.toFixed(2)}%)
             </span>
             {autoPaperEnabled && <span className="tv-quant-bot-pill">🤖 跟单中</span>}
+          </button>
+
+          <button
+            className={`tv-quant-tab ${activeTab === 'daemon' ? 'active' : ''}`}
+            onClick={() => onChangeTab('daemon')}
+          >
+            <Server size={13} />
+            <span>7×24 后台引擎</span>
+            <span className="tv-quant-tab-meta">
+              {serverTasks.filter((t) => t.enabled).length}/{serverTasks.length} 运行
+            </span>
           </button>
         </div>
 
@@ -906,6 +958,294 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                               : `${fmtUsd(rec.pnl)} (${(rec.pnlPct ?? 0) >= 0 ? '+' : ''}${(
                                   rec.pnlPct ?? 0
                                 ).toFixed(2)}%)`}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: 7x24 SERVER-SIDE STRATEGY DAEMON */}
+      {activeTab === 'daemon' && (
+        <div className="tv-quant-body tv-paper-grid">
+          {/* Left: Deploy Current Chart Strategy to 7x24 Server */}
+          <div className="tv-paper-ticket">
+            <div className="tv-paper-ticket-head">
+              <span style={{ fontWeight: 700, fontSize: 12.5, color: 'var(--text-bright)' }}>
+                部署到 7×24 后台
+              </span>
+              <span className="tv-badge-market mini crypto">关网页仍运行</span>
+            </div>
+
+            <div
+              style={{
+                fontSize: 11.5,
+                color: 'var(--text-primary)',
+                background: 'var(--bg-surface)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 5,
+                padding: '6px 8px',
+                lineHeight: 1.45,
+              }}
+            >
+              <div>
+                <strong>{info.displayCode}</strong> · {timeframe.toUpperCase()} ·{' '}
+                {activeStrategyMeta.shortName}
+              </div>
+              <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                止损 {strategyConfig.stopLossPct}% / 止盈 {strategyConfig.takeProfitPct}% ·{' '}
+                {strategyConfig.allowShort ? '多空双向' : '仅做多'}
+              </div>
+            </div>
+
+            <div className="tv-setting-row" style={{ gap: 6 }}>
+              <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>巡检频率</span>
+              <select
+                className="tv-slot-provider-select"
+                style={{ height: 26 }}
+                value={deployInterval}
+                onChange={(e) => setDeployInterval(Number(e.target.value))}
+              >
+                <option value={30}>每 30 秒</option>
+                <option value={60}>每 1 分钟</option>
+                <option value={300}>每 5 分钟</option>
+                <option value={900}>每 15 分钟</option>
+              </select>
+            </div>
+
+            <label className="tv-qparam-check">
+              <input
+                type="checkbox"
+                checked={deployWebhook}
+                onChange={(e) => setDeployWebhook(e.target.checked)}
+              />
+              <span>触发信号自动推送 Webhook</span>
+              {!webhookConfigured && (
+                <button
+                  className="tv-slot-link-btn"
+                  style={{ marginLeft: 'auto' }}
+                  onClick={onOpenWebhookSettings}
+                >
+                  去配置
+                </button>
+              )}
+            </label>
+
+            <label className="tv-qparam-check">
+              <input
+                type="checkbox"
+                checked={deployPaper}
+                onChange={(e) => setDeployPaper(e.target.checked)}
+              />
+              <span>触发信号自动执行模拟盘下单</span>
+            </label>
+
+            <label className="tv-qparam-check">
+              <input
+                type="checkbox"
+                checked={deployAiConfirm}
+                onChange={(e) => setDeployAiConfirm(e.target.checked)}
+              />
+              <span>启用 L1 AI 二次复核过滤假突破</span>
+            </label>
+
+            <button
+              className="tv-btn tv-btn-primary"
+              style={{ height: 30, justifyContent: 'center', fontWeight: 700, marginTop: 2 }}
+              disabled={daemonBusy}
+              onClick={() =>
+                onDeployServerTask({
+                  intervalSeconds: deployInterval,
+                  pushWebhook: deployWebhook,
+                  autoPaper: deployPaper,
+                  requireAiConfirm: deployAiConfirm,
+                })
+              }
+            >
+              <Server size={13} />
+              <span>部署 {info.displayCode} 到后台运行</span>
+            </button>
+          </div>
+
+          {/* Right: Daemon Status + Deployed Tasks / Signal Logs */}
+          <div className="tv-paper-ledger">
+            <div className="tv-paper-acct-bar tabular-nums">
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                <span className={`tv-dot ${daemonStats?.running ? 'live' : 'error'}`} />
+                <strong style={{ color: 'var(--text-bright)' }}>
+                  {daemonStats?.running ? '服务端守护进程运行中' : '未连接守护进程'}
+                </strong>
+              </div>
+              <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                累计巡检 {daemonStats?.tickCount ?? 0} 次
+                {daemonStats?.lastTickAt ? ` · 上次 ${fmtTime(daemonStats.lastTickAt)}` : ''}
+              </span>
+              <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 6 }}>
+                <button
+                  className="tv-btn active"
+                  style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                  disabled={daemonBusy || serverTasks.filter((t) => t.enabled).length === 0}
+                  onClick={() => onRunServerTasksNow()}
+                >
+                  <RefreshCw size={11} className={daemonBusy ? 'tv-spin' : ''} />
+                  <span>{daemonBusy ? '巡检中...' : '立即巡检全部'}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="tv-quant-subbar" style={{ padding: '4px 10px' }}>
+              <div style={{ display: 'inline-flex', gap: 6 }}>
+                <button
+                  className={`tv-wl-chip ${daemonView === 'tasks' ? 'active' : ''}`}
+                  onClick={() => setDaemonView('tasks')}
+                >
+                  后台策略任务 ({serverTasks.length})
+                </button>
+                <button
+                  className={`tv-wl-chip ${daemonView === 'events' ? 'active' : ''}`}
+                  onClick={() => setDaemonView('events')}
+                >
+                  触发日志 ({serverEvents.length})
+                </button>
+              </div>
+              {daemonView === 'events' && serverEvents.length > 0 && (
+                <button
+                  className="tv-slot-link-btn"
+                  onClick={onClearServerEvents}
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  清空日志
+                </button>
+              )}
+            </div>
+
+            <div className="tv-quant-scroll">
+              {daemonView === 'tasks' ? (
+                serverTasks.length === 0 ? (
+                  <div className="tv-quant-empty">
+                    尚未部署后台策略。先在「策略回测」里调好参数，再点左侧「部署到后台运行」，关闭浏览器后服务端仍会 7×24 盯盘并推送 Webhook。
+                  </div>
+                ) : (
+                  <table className="tv-quant-table tabular-nums">
+                    <thead>
+                      <tr>
+                        <th>标的 / 周期</th>
+                        <th>策略</th>
+                        <th>上次巡检 / 信号</th>
+                        <th>动作配置</th>
+                        <th style={{ textAlign: 'right' }}>控制</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {serverTasks.map((task) => {
+                        const tInfo = getSymbolInfo(task.symbol, task.market);
+                        const stratName =
+                          STRATEGY_LIST.find((s) => s.id === task.strategy.strategyId)?.shortName ??
+                          task.strategy.strategyId;
+                        return (
+                          <tr key={task.id} style={{ opacity: task.enabled ? 1 : 0.55 }}>
+                            <td>
+                              <button
+                                className="tv-slot-link-btn"
+                                onClick={() => onSelectSymbol(task.symbol, task.market)}
+                              >
+                                {tInfo.displayCode}
+                              </button>{' '}
+                              <span style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                                {task.timeframe.toUpperCase()} · {task.intervalSeconds}s
+                              </span>
+                            </td>
+                            <td>{stratName}</td>
+                            <td>
+                              {task.lastError ? (
+                                <span style={{ color: '#ef5350' }} title={task.lastError}>
+                                  ✕ {task.lastError.slice(0, 26)}
+                                </span>
+                              ) : task.lastCheckedAt ? (
+                                <span>
+                                  {task.lastPrice
+                                    ? formatPrice(task.lastPrice, tInfo.pricePrecision)
+                                    : ''}{' '}
+                                  · {task.lastReason || task.lastSignal || '已检查'}
+                                </span>
+                              ) : (
+                                <span style={{ color: 'var(--text-secondary)' }}>等待首次巡检</span>
+                              )}
+                            </td>
+                            <td style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                              {[
+                                task.pushWebhook ? 'Webhook' : '',
+                                task.autoPaper ? '模拟盘' : '',
+                                task.requireAiConfirm ? 'AI复核' : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' + ') || '仅记录'}
+                            </td>
+                            <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                              <button
+                                className="tv-preset-chip"
+                                style={{ marginRight: 4 }}
+                                disabled={daemonBusy}
+                                onClick={() => onRunServerTasksNow(task.id)}
+                                title="立即拉取实时 K 线巡检此策略"
+                              >
+                                <Play size={10} style={{ display: 'inline', verticalAlign: '-1px' }} /> 测
+                              </button>
+                              <button
+                                className={`tv-preset-chip ${task.enabled ? 'active' : ''}`}
+                                style={{ marginRight: 4 }}
+                                onClick={() => onToggleServerTask(task.id)}
+                              >
+                                {task.enabled ? '运行中' : '已暂停'}
+                              </button>
+                              <button
+                                className="tv-preset-chip"
+                                onClick={() => onDeleteServerTask(task.id)}
+                                title="删除此后台任务"
+                              >
+                                <Trash2 size={10} style={{ display: 'inline', verticalAlign: '-1px' }} />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )
+              ) : serverEvents.length === 0 ? (
+                <div className="tv-quant-empty">暂无后台触发信号日志（策略触发买卖信号或止盈止损时自动记录）</div>
+              ) : (
+                <table className="tv-quant-table tabular-nums">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>标的</th>
+                      <th>信号 / 价格</th>
+                      <th>触发逻辑</th>
+                      <th>模拟盘 / Webhook</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {serverEvents.map((ev) => {
+                      const eInfo = getSymbolInfo(ev.symbol, ev.market);
+                      return (
+                        <tr key={ev.id}>
+                          <td>{fmtTime(Math.floor(ev.timestamp / 1000))}</td>
+                          <td>
+                            {eInfo.displayCode} {ev.timeframe.toUpperCase()}
+                          </td>
+                          <td className={ev.signal === 'buy' ? 'text-up' : 'text-down'} style={{ fontWeight: 700 }}>
+                            {ev.signal === 'buy' ? '买入' : '卖出'} @{' '}
+                            {formatPrice(ev.price, eInfo.pricePrecision)}
+                          </td>
+                          <td>{ev.reason}</td>
+                          <td style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                            {[ev.paperAction, ev.webhookStatus].filter(Boolean).join(' · ') || '-'}
                           </td>
                         </tr>
                       );

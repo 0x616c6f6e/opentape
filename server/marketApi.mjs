@@ -19,9 +19,16 @@ import {
   getUserProxyConfig,
   isAllowedSecretField,
   loadUserVault,
+  saveUserVault,
   toPublicVault,
   updateUserVault,
 } from './userStore.mjs';
+import {
+  getDaemonRuntimeStats,
+  runUserTasksNow,
+  startStrategyDaemon,
+} from './strategyDaemon.mjs';
+import { normalizePaperAccount } from './strategyEngine.mjs';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -1003,6 +1010,330 @@ function getCryptoProviderOrder(preferred) {
   return ['binance', 'okx', 'gate', 'bybit'];
 }
 
+export async function fetchMarketCandlesForVault(market, symbol, timeframe, vault) {
+  const userProxy = getUserProxyConfig(vault || {});
+  const sym = String(symbol || '').trim().toUpperCase();
+  const tf = String(timeframe || '15m').trim();
+
+  if (market === 'crypto') {
+    const preferred = String(vault?.preferences?.cryptoProvider || 'auto').trim().toLowerCase();
+    const order = getCryptoProviderOrder(preferred);
+    const errors = [];
+    for (const p of order) {
+      try {
+        let candles;
+        if (p === 'okx') candles = await fetchOKXKlinesNormalized(sym, tf, 150, userProxy);
+        else if (p === 'gate') candles = await fetchGateKlinesNormalized(sym, tf, 150, userProxy);
+        else if (p === 'bybit') candles = await fetchBybitKlinesNormalized(sym, tf, 150, userProxy);
+        else candles = await fetchBinanceKlinesNormalized(sym, tf, 150, userProxy);
+        return { candles, provider: p };
+      } catch (err) {
+        errors.push(`${p}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    throw new Error(`加密货币 K 线获取失败（${errors.join(' | ')}）`);
+  }
+
+  const preferredUs = String(vault?.preferences?.usProvider || 'sina').trim().toLowerCase();
+  const providers =
+    preferredUs === 'yahoo' ? ['yahoo', 'sina', 'tencent'] : ['sina', 'tencent', 'yahoo'];
+  const errors = [];
+  for (const p of providers) {
+    try {
+      let candles;
+      if (p === 'sina') candles = await fetchSinaUSKlines(sym, tf, userProxy);
+      else if (p === 'tencent') {
+        if (tf !== '1d' && tf !== '1w') continue;
+        candles = await fetchTencentDailyOrWeeklyKlines(sym, tf, userProxy);
+      } else {
+        candles = await fetchYahooUSKlines(sym, tf, userProxy);
+      }
+      return { candles, provider: p };
+    } catch (err) {
+      errors.push(`${p}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  throw new Error(`美股 K 线获取失败（${errors.join(' | ')}）`);
+}
+
+export async function dispatchWebhookForVault(vault, signal, options = {}) {
+  const userProxy = getUserProxyConfig(vault || {});
+  const webhookUrl = String(options.webhookUrl || vault?.secrets?.webhookUrl || '').trim();
+  const formatPref = String(options.format || vault?.preferences?.webhookFormat || 'auto').trim();
+  const explicitChannel = String(
+    options.channel !== undefined ? options.channel : vault?.preferences?.webhookChannel || ''
+  ).trim();
+
+  if (!webhookUrl) {
+    throw new Error('请先在「设置 → 信号推送」中保存 Webhook URL');
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(webhookUrl);
+    if (!/^https?:$/i.test(parsedUrl.protocol)) {
+      throw new Error('仅支持 http:// 或 https:// 地址');
+    }
+  } catch (err) {
+    throw new Error(`Webhook URL 格式无效：${err instanceof Error ? err.message : '请检查地址'}`);
+  }
+
+  const detectFormat = (urlStr, pref) => {
+    if (pref && pref !== 'auto') return pref;
+    const lower = urlStr.toLowerCase();
+    if (lower.includes('sctapi.ftqq.com') || lower.includes('.ft07.com') || /\.send(\?|$)/i.test(lower)) return 'serverchan';
+    if (lower.includes('open.feishu.cn') || lower.includes('open.larksuite.com')) return 'feishu';
+    if (lower.includes('oapi.dingtalk.com')) return 'dingtalk';
+    if (lower.includes('qyapi.weixin.qq.com')) return 'wecom';
+    if (lower.includes('discord.com/api/webhooks') || lower.includes('discordapp.com/api/webhooks')) return 'discord';
+    if (lower.includes('api.telegram.org')) return 'telegram';
+    if (lower.includes('api.day.app')) return 'bark';
+    return 'generic';
+  };
+
+  const resolvedFormat = detectFormat(webhookUrl, formatPref);
+  const sentLabel =
+    signal.sentiment === 'bullish'
+      ? '🟢 利好'
+      : signal.sentiment === 'bearish'
+      ? '🔴 利空'
+      : '🔵 中性/事件';
+  const typeLabel =
+    signal.type === 'price_alert'
+      ? '价格预警'
+      : signal.type === 'jev_news'
+      ? 'Jev 突发信号'
+      : signal.tier === 'Quant'
+      ? '7×24 策略信号'
+      : 'AI 信号';
+  const scoreText =
+    typeof signal.impactScore === 'number' ? `影响 ${signal.impactScore}/10` : '';
+  const headerTitle = `[OpenTape ${typeLabel}] ${signal.symbol || 'MARKET'} · ${sentLabel}${
+    scoreText ? ` · ${scoreText}` : ''
+  }`;
+  const detailLines = [
+    signal.title ? `标题：${signal.title}` : '',
+    signal.summary ? `摘要：${signal.summary}` : '',
+    signal.reason ? `逻辑：${signal.reason}` : '',
+    signal.model ? `模型：${signal.tier ? `${signal.tier} · ` : ''}${signal.model}` : '',
+    signal.source ? `来源：${signal.source}` : '',
+    signal.url ? `链接：${signal.url}` : '',
+  ].filter(Boolean);
+  const plainBody = detailLines.join('\n');
+
+  let targetUrl = webhookUrl;
+  let payload;
+  let formBody = null;
+
+  if (resolvedFormat === 'serverchan') {
+    const channelVal = explicitChannel || parsedUrl.searchParams.get('channel') || '';
+    targetUrl = `${parsedUrl.origin}${parsedUrl.pathname}`;
+    const mdDesp = detailLines
+      .map((l) => {
+        if (l.startsWith('链接：')) {
+          const u = l.slice(3).trim();
+          return `[查看原文 / 打开终端](${u})`;
+        }
+        const colon = l.indexOf('：');
+        return colon > 0 ? `**${l.slice(0, colon + 1)}**${l.slice(colon + 1)}` : l;
+      })
+      .join('\n\n');
+    const form = new URLSearchParams();
+    form.set('title', headerTitle.slice(0, 64));
+    form.set('desp', mdDesp || headerTitle);
+    if (channelVal) form.set('channel', channelVal);
+    formBody = form.toString();
+  } else if (resolvedFormat === 'feishu') {
+    const template =
+      signal.sentiment === 'bullish' ? 'green' : signal.sentiment === 'bearish' ? 'red' : 'blue';
+    payload = {
+      msg_type: 'interactive',
+      card: {
+        header: { template, title: { tag: 'plain_text', content: headerTitle } },
+        elements: [
+          {
+            tag: 'markdown',
+            content: detailLines
+              .filter((l) => !l.startsWith('链接：'))
+              .map((l) => `- **${l.slice(0, l.indexOf('：') + 1)}**${l.slice(l.indexOf('：') + 1)}`)
+              .join('\n'),
+          },
+          ...(signal.url
+            ? [
+                {
+                  tag: 'action',
+                  actions: [
+                    {
+                      tag: 'button',
+                      text: { tag: 'plain_text', content: '查看原文 / 打开终端' },
+                      type: 'primary',
+                      url: signal.url,
+                    },
+                  ],
+                },
+              ]
+            : []),
+        ],
+      },
+    };
+  } else if (resolvedFormat === 'dingtalk') {
+    payload = {
+      msgtype: 'markdown',
+      markdown: {
+        title: headerTitle,
+        text: `### ${headerTitle}\n\n${detailLines.map((l) => `- ${l}`).join('\n')}`,
+      },
+    };
+  } else if (resolvedFormat === 'wecom') {
+    const colorTag =
+      signal.sentiment === 'bullish' ? 'info' : signal.sentiment === 'bearish' ? 'warning' : 'comment';
+    payload = {
+      msgtype: 'markdown',
+      markdown: {
+        content: `**<font color="${colorTag}">${headerTitle}</font>**\n${detailLines
+          .map((l) => `> ${l}`)
+          .join('\n')}`,
+      },
+    };
+  } else if (resolvedFormat === 'discord') {
+    const embedColor =
+      signal.sentiment === 'bullish' ? 0x26a69a : signal.sentiment === 'bearish' ? 0xef5350 : 0x2962ff;
+    payload = {
+      username: 'OpenTape Signal Bot',
+      embeds: [
+        {
+          title: headerTitle,
+          description: [signal.title, signal.summary, signal.reason].filter(Boolean).join('\n\n'),
+          url: signal.url || undefined,
+          color: embedColor,
+          fields: [
+            ...(signal.symbol ? [{ name: '标的', value: String(signal.symbol), inline: true }] : []),
+            ...(scoreText ? [{ name: '评分', value: scoreText, inline: true }] : []),
+            ...(signal.model ? [{ name: '引擎', value: `${signal.tier ? `${signal.tier} · ` : ''}${signal.model}`, inline: true }] : []),
+          ],
+          timestamp: new Date().toISOString(),
+        },
+      ],
+    };
+  } else if (resolvedFormat === 'telegram') {
+    const chatId = parsedUrl.searchParams.get('chat_id') || '';
+    targetUrl = `${parsedUrl.origin}${parsedUrl.pathname}`;
+    payload = {
+      ...(chatId ? { chat_id: chatId } : {}),
+      text: `${headerTitle}\n\n${plainBody}`,
+      disable_web_page_preview: false,
+    };
+  } else if (resolvedFormat === 'bark') {
+    payload = {
+      title: headerTitle,
+      body: plainBody,
+      group: 'OpenTape',
+      ...(signal.url ? { url: signal.url } : {}),
+    };
+  } else {
+    payload = {
+      event: options.isTest ? 'webhook.test' : 'signal.triggered',
+      app: 'OpenTape',
+      timestamp: new Date().toISOString(),
+      title: headerTitle,
+      text: plainBody,
+      signal,
+    };
+  }
+
+  const t0 = Date.now();
+  const upstream =
+    formBody !== null
+      ? await safePostBody(
+          targetUrl,
+          formBody,
+          'application/x-www-form-urlencoded',
+          {},
+          { proxyCfg: userProxy, timeoutMs: 12000 }
+        )
+      : await safePostJson(targetUrl, payload, {}, { proxyCfg: userProxy, timeoutMs: 12000 });
+  const ms = Date.now() - t0;
+
+  let respJson = null;
+  try {
+    respJson = JSON.parse(upstream.text || '{}');
+  } catch {
+    // non-JSON ok
+  }
+
+  const logicalErr =
+    (respJson && typeof respJson.code === 'number' && respJson.code !== 0 && respJson.code !== 200
+      ? respJson.msg || respJson.message || `code ${respJson.code}`
+      : null) ||
+    (respJson && respJson.data && typeof respJson.data.errno === 'number' && respJson.data.errno !== 0
+      ? respJson.data.error || `errno ${respJson.data.errno}`
+      : null) ||
+    (respJson && typeof respJson.errcode === 'number' && respJson.errcode !== 0
+      ? respJson.errmsg || `errcode ${respJson.errcode}`
+      : null) ||
+    (respJson && respJson.ok === false
+      ? respJson.description || 'Webhook rejected'
+      : null);
+
+  if (upstream.status < 200 || upstream.status >= 300 || logicalErr) {
+    const err = new Error(
+      `Webhook 推送失败 (${resolvedFormat} / HTTP ${upstream.status}): ${
+        logicalErr || upstream.text.slice(0, 220)
+      }`
+    );
+    err.httpStatus = upstream.status >= 400 ? upstream.status : 502;
+    throw err;
+  }
+
+  return { ok: true, format: resolvedFormat, ms };
+}
+
+export async function callAIForVault(vault, moduleId, messages, temperature = 0.2) {
+  const mod = vault?.preferences?.aiModules?.[moduleId];
+  const provider = String(mod?.provider || vault?.preferences?.aiProvider || 'openai').trim();
+  const channel = getProviderChannelFromVault(vault, provider);
+  const baseUrl = String(channel.baseUrl || vault?.preferences?.aiBaseUrl || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const apiKey = getProviderApiKeyFromVault(vault, provider);
+  const model = String(
+    mod?.model || vault?.preferences?.aiModelFast || vault?.preferences?.aiModelStandard || ''
+  ).trim();
+  const userProxy = getUserProxyConfig(vault || {});
+
+  if (!baseUrl || !model) {
+    throw new Error('AI 模块未配置');
+  }
+
+  // OpenAI Chat Completions lightweight call for server-side L1 confirmation
+  const stripped = baseUrl.replace(/\/(chat\/completions|responses|messages|models)$/i, '');
+  const endpoint = /\/v\d+(beta)?(\/openai)?$/i.test(stripped)
+    ? `${stripped}/chat/completions`
+    : `${stripped}/v1/chat/completions`;
+  const headers = {};
+  if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+
+  const upstream = await safePostJson(
+    endpoint,
+    { model, messages, temperature },
+    headers,
+    { proxyCfg: userProxy, timeoutMs: 25000 }
+  );
+  if (upstream.status < 200 || upstream.status >= 300) {
+    throw new Error(`HTTP ${upstream.status}`);
+  }
+  const parsed = JSON.parse(upstream.text || '{}');
+  return { content: parsed?.choices?.[0]?.message?.content ?? '', model: parsed.model ?? model };
+}
+
+export function ensureStrategyDaemonStarted() {
+  startStrategyDaemon({
+    fetchCandles: fetchMarketCandlesForVault,
+    dispatchWebhook: dispatchWebhookForVault,
+    callAI: callAIForVault,
+  });
+}
+
 /**
  * Shared Node HTTP request handler for all `/api/*` endpoints.
  * Enforces Google account login and strictly isolates secrets & proxy settings per Google user.
@@ -1754,37 +2085,57 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
       return true;
     }
 
-    // Webhook signal push & test (Feishu / DingTalk / WeCom / Discord / Telegram / Bark / Generic JSON)
+    // 7x24 Server-side Quant Strategy Daemon endpoints (per authenticated Google account)
+    if (parsed.pathname === '/api/quant/daemon' && req.method === 'GET') {
+      ensureStrategyDaemonStarted();
+      sendJson(200, {
+        daemon: getDaemonRuntimeStats(),
+        tasks: Array.isArray(vault.serverTasks) ? vault.serverTasks : [],
+        events: Array.isArray(vault.serverEvents) ? vault.serverEvents : [],
+        paperAccount: normalizePaperAccount(vault.preferences?.paperAccount),
+      });
+      return true;
+    }
+
+    if (parsed.pathname === '/api/quant/tasks' && req.method === 'PUT') {
+      ensureStrategyDaemonStarted();
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const incoming = Array.isArray(body.tasks) ? body.tasks.slice(0, 30) : [];
+      const nextVault = { ...vault, serverTasks: incoming };
+      const saved = saveUserVault(user, nextVault);
+      sendJson(200, {
+        daemon: getDaemonRuntimeStats(),
+        tasks: saved.serverTasks || [],
+        events: saved.serverEvents || [],
+      });
+      return true;
+    }
+
+    if (parsed.pathname === '/api/quant/tasks/run-now' && req.method === 'POST') {
+      ensureStrategyDaemonStarted();
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const taskId = typeof body.taskId === 'string' ? body.taskId.trim() : '';
+      const outcome = await runUserTasksNow(user, taskId);
+      sendJson(200, outcome);
+      return true;
+    }
+
+    if (parsed.pathname === '/api/quant/events' && req.method === 'DELETE') {
+      const nextVault = { ...vault, serverEvents: [] };
+      saveUserVault(user, nextVault);
+      sendJson(200, { ok: true, events: [] });
+      return true;
+    }
+
+    // Webhook signal push & test (delegated to shared dispatchWebhookForVault)
     if (
       (parsed.pathname === '/api/webhook/send' || parsed.pathname === '/api/webhook/test') &&
       req.method === 'POST'
     ) {
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
-      const webhookUrl = String(body.webhookUrl || vault.secrets.webhookUrl || '').trim();
-      const formatPref = String(body.format || vault.preferences.webhookFormat || 'auto').trim();
-      const explicitChannel = String(
-        body.channel !== undefined ? body.channel : vault.preferences.webhookChannel || ''
-      ).trim();
-
-      if (!webhookUrl) {
-        sendJson(400, { error: '请先在「设置 → 信号推送」中保存 Webhook URL' });
-        return true;
-      }
-
-      let parsedUrl;
-      try {
-        parsedUrl = new URL(webhookUrl);
-        if (!/^https?:$/i.test(parsedUrl.protocol)) {
-          throw new Error('仅支持 http:// 或 https:// 地址');
-        }
-      } catch (err) {
-        sendJson(400, {
-          error: `Webhook URL 格式无效：${err instanceof Error ? err.message : '请检查地址'}`,
-        });
-        return true;
-      }
-
       const isTest = parsed.pathname === '/api/webhook/test';
       const signal = isTest
         ? {
@@ -1796,7 +2147,7 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
             novelty: '测试信号',
             title: 'OpenTape Webhook 信号推送连通测试',
             summary: '这是一条来自 OpenTape AI 监控引擎的测试信号，说明你的 Webhook 通道已就绪。',
-            reason: '后续当 AI 自动评分或价格预警触发时，将自动按此格式实时推送。',
+            reason: '后续当 AI 自动评分、7×24 策略或价格预警触发时，将自动按此格式实时推送。',
             source: 'OpenTape',
             tier: 'L1',
             model: 'Webhook Self-Test',
@@ -1804,235 +2155,18 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
           }
         : body.signal || {};
 
-      const detectFormat = (urlStr, pref) => {
-        if (pref && pref !== 'auto') return pref;
-        const lower = urlStr.toLowerCase();
-        if (lower.includes('sctapi.ftqq.com') || lower.includes('.ft07.com') || /\.send(\?|$)/i.test(lower)) return 'serverchan';
-        if (lower.includes('open.feishu.cn') || lower.includes('open.larksuite.com')) return 'feishu';
-        if (lower.includes('oapi.dingtalk.com')) return 'dingtalk';
-        if (lower.includes('qyapi.weixin.qq.com')) return 'wecom';
-        if (lower.includes('discord.com/api/webhooks') || lower.includes('discordapp.com/api/webhooks')) return 'discord';
-        if (lower.includes('api.telegram.org')) return 'telegram';
-        if (lower.includes('api.day.app')) return 'bark';
-        return 'generic';
-      };
-
-      const resolvedFormat = detectFormat(webhookUrl, formatPref);
-      const sentLabel =
-        signal.sentiment === 'bullish'
-          ? '🟢 利好'
-          : signal.sentiment === 'bearish'
-          ? '🔴 利空'
-          : '🔵 中性/事件';
-      const typeLabel =
-        signal.type === 'price_alert'
-          ? '价格预警'
-          : signal.type === 'jev_news'
-          ? 'Jev 突发信号'
-          : 'AI 信号';
-      const scoreText =
-        typeof signal.impactScore === 'number' ? `影响 ${signal.impactScore}/10` : '';
-      const headerTitle = `[OpenTape ${typeLabel}] ${signal.symbol || 'MARKET'} · ${sentLabel}${
-        scoreText ? ` · ${scoreText}` : ''
-      }`;
-      const detailLines = [
-        signal.title ? `标题：${signal.title}` : '',
-        signal.summary ? `摘要：${signal.summary}` : '',
-        signal.reason ? `逻辑：${signal.reason}` : '',
-        signal.model ? `模型：${signal.tier ? `${signal.tier} · ` : ''}${signal.model}` : '',
-        signal.source ? `来源：${signal.source}` : '',
-        signal.url ? `链接：${signal.url}` : '',
-      ].filter(Boolean);
-      const plainBody = detailLines.join('\n');
-
-      let targetUrl = webhookUrl;
-      let payload;
-      let formBody = null;
-
-      if (resolvedFormat === 'serverchan') {
-        const channelVal = explicitChannel || parsedUrl.searchParams.get('channel') || '';
-        targetUrl = `${parsedUrl.origin}${parsedUrl.pathname}`;
-        const mdDesp = detailLines
-          .map((l) => {
-            if (l.startsWith('链接：')) {
-              const u = l.slice(3).trim();
-              return `[查看原文 / 打开终端](${u})`;
-            }
-            const colon = l.indexOf('：');
-            return colon > 0 ? `**${l.slice(0, colon + 1)}**${l.slice(colon + 1)}` : l;
-          })
-          .join('\n\n');
-        const form = new URLSearchParams();
-        form.set('title', headerTitle.slice(0, 64));
-        form.set('desp', mdDesp || headerTitle);
-        if (channelVal) {
-          form.set('channel', channelVal);
-        }
-        formBody = form.toString();
-      } else if (resolvedFormat === 'feishu') {
-        const template =
-          signal.sentiment === 'bullish'
-            ? 'green'
-            : signal.sentiment === 'bearish'
-            ? 'red'
-            : 'blue';
-        payload = {
-          msg_type: 'interactive',
-          card: {
-            header: {
-              template,
-              title: { tag: 'plain_text', content: headerTitle },
-            },
-            elements: [
-              {
-                tag: 'markdown',
-                content: detailLines
-                  .filter((l) => !l.startsWith('链接：'))
-                  .map((l) => `- **${l.slice(0, l.indexOf('：') + 1)}**${l.slice(l.indexOf('：') + 1)}`)
-                  .join('\n'),
-              },
-              ...(signal.url
-                ? [
-                    {
-                      tag: 'action',
-                      actions: [
-                        {
-                          tag: 'button',
-                          text: { tag: 'plain_text', content: '查看原文 / 打开终端' },
-                          type: 'primary',
-                          url: signal.url,
-                        },
-                      ],
-                    },
-                  ]
-                : []),
-            ],
-          },
-        };
-      } else if (resolvedFormat === 'dingtalk') {
-        payload = {
-          msgtype: 'markdown',
-          markdown: {
-            title: headerTitle,
-            text: `### ${headerTitle}\n\n${detailLines.map((l) => `- ${l}`).join('\n')}`,
-          },
-        };
-      } else if (resolvedFormat === 'wecom') {
-        const colorTag =
-          signal.sentiment === 'bullish'
-            ? 'info'
-            : signal.sentiment === 'bearish'
-            ? 'warning'
-            : 'comment';
-        payload = {
-          msgtype: 'markdown',
-          markdown: {
-            content: `**<font color="${colorTag}">${headerTitle}</font>**\n${detailLines
-              .map((l) => `> ${l}`)
-              .join('\n')}`,
-          },
-        };
-      } else if (resolvedFormat === 'discord') {
-        const embedColor =
-          signal.sentiment === 'bullish'
-            ? 0x26a69a
-            : signal.sentiment === 'bearish'
-            ? 0xef5350
-            : 0x2962ff;
-        payload = {
-          username: 'OpenTape Signal Bot',
-          embeds: [
-            {
-              title: headerTitle,
-              description: [signal.title, signal.summary, signal.reason].filter(Boolean).join('\n\n'),
-              url: signal.url || undefined,
-              color: embedColor,
-              fields: [
-                ...(signal.symbol ? [{ name: '标的', value: String(signal.symbol), inline: true }] : []),
-                ...(scoreText ? [{ name: '评分', value: scoreText, inline: true }] : []),
-                ...(signal.model ? [{ name: '引擎', value: `${signal.tier ? `${signal.tier} · ` : ''}${signal.model}`, inline: true }] : []),
-              ],
-              timestamp: new Date().toISOString(),
-            },
-          ],
-        };
-      } else if (resolvedFormat === 'telegram') {
-        const chatId = parsedUrl.searchParams.get('chat_id') || '';
-        const cleanBase = `${parsedUrl.origin}${parsedUrl.pathname}`;
-        targetUrl = cleanBase;
-        payload = {
-          ...(chatId ? { chat_id: chatId } : {}),
-          text: `${headerTitle}\n\n${plainBody}`,
-          disable_web_page_preview: false,
-        };
-      } else if (resolvedFormat === 'bark') {
-        payload = {
-          title: headerTitle,
-          body: plainBody,
-          group: 'OpenTape',
-          ...(signal.url ? { url: signal.url } : {}),
-        };
-      } else {
-        payload = {
-          event: isTest ? 'webhook.test' : 'signal.triggered',
-          app: 'OpenTape',
-          timestamp: new Date().toISOString(),
-          title: headerTitle,
-          text: plainBody,
-          signal,
-        };
-      }
-
-      const t0 = Date.now();
-      const upstream =
-        formBody !== null
-          ? await safePostBody(
-              targetUrl,
-              formBody,
-              'application/x-www-form-urlencoded',
-              {},
-              { proxyCfg: userProxy, timeoutMs: 12000 }
-            )
-          : await safePostJson(
-              targetUrl,
-              payload,
-              {},
-              { proxyCfg: userProxy, timeoutMs: 12000 }
-            );
-      const ms = Date.now() - t0;
-
-      // Also check Feishu / DingTalk / WeCom / Telegram / ServerChan logical error codes inside HTTP 200 JSON
-      let respJson = null;
       try {
-        respJson = JSON.parse(upstream.text || '{}');
-      } catch {
-        // non-JSON ok
-      }
-
-      const logicalErr =
-        (respJson && typeof respJson.code === 'number' && respJson.code !== 0 && respJson.code !== 200
-          ? respJson.msg || respJson.message || `code ${respJson.code}`
-          : null) ||
-        (respJson && respJson.data && typeof respJson.data.errno === 'number' && respJson.data.errno !== 0
-          ? respJson.data.error || `errno ${respJson.data.errno}`
-          : null) ||
-        (respJson && typeof respJson.errcode === 'number' && respJson.errcode !== 0
-          ? respJson.errmsg || `errcode ${respJson.errcode}`
-          : null) ||
-        (respJson && respJson.ok === false
-          ? respJson.description || 'Webhook rejected'
-          : null);
-
-      if (upstream.status < 200 || upstream.status >= 300 || logicalErr) {
-        sendJson(upstream.status >= 400 ? upstream.status : 502, {
-          error: `Webhook 推送失败 (${resolvedFormat} / HTTP ${upstream.status}): ${
-            logicalErr || upstream.text.slice(0, 220)
-          }`,
+        const result = await dispatchWebhookForVault(vault, signal, {
+          webhookUrl: body.webhookUrl,
+          format: body.format,
+          channel: body.channel,
+          isTest,
         });
-        return true;
+        sendJson(200, result);
+      } catch (err) {
+        const status = err && typeof err === 'object' && 'httpStatus' in err ? err.httpStatus : 400;
+        sendJson(status, { error: err instanceof Error ? err.message : 'Webhook 推送失败' });
       }
-
-      sendJson(200, { ok: true, format: resolvedFormat, ms });
       return true;
     }
 

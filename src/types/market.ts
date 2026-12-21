@@ -91,6 +91,16 @@ export type DrawingItem =
       p2: DrawingPoint;
     };
 
+export interface PriceAlert {
+  id: string;
+  symbol: string;
+  market: MarketType;
+  price: number;
+  direction: 'above' | 'below';
+  triggered: boolean;
+  createdAt: number;
+}
+
 export const DEFAULT_US_SYMBOLS: SymbolInfo[] = [
   { symbol: 'NVDA', market: 'us', displayCode: 'NVDA', quoteAsset: 'USD', name: '英伟达 NVIDIA', exchange: 'NASDAQ', pricePrecision: 2, emMarket: '105' },
   { symbol: 'AAPL', market: 'us', displayCode: 'AAPL', quoteAsset: 'USD', name: '苹果 Apple', exchange: 'NASDAQ', pricePrecision: 2, emMarket: '105' },

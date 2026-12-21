@@ -1,5 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  BarChart2,
+  Bell,
+  BellOff,
+  Camera,
+  Copy,
+  Crosshair,
+  LineChart,
+  Magnet,
+  Maximize2,
+  Minus,
+  Radio,
+  RefreshCw,
+  Ruler,
+  Settings,
+  Sparkles,
+  Trash2,
+  TrendingUp,
+  Zap,
+} from 'lucide-react';
+import {
   Candle,
   ChartType,
   ConnectionStatus,
@@ -7,10 +28,12 @@ import {
   DEFAULT_US_SYMBOLS,
   DrawingItem,
   DrawingTool,
+  formatPrice,
   getSymbolInfo,
   getTimeframeSeconds,
   IndicatorConfig,
   MarketType,
+  PriceAlert,
   PriceScaleMode,
   SymbolInfo,
   TickerData,
@@ -38,7 +61,8 @@ import {
 } from './services/usStockService';
 import { TopToolbar } from './components/TopToolbar';
 import { LeftToolbar } from './components/LeftToolbar';
-import { ChartCanvas, ChartCanvasHandle } from './components/ChartCanvas';
+import { ChartCanvas, ChartCanvasHandle, ChartContextMenuPayload } from './components/ChartCanvas';
+import { ContextMenu, ContextMenuEntry } from './components/ContextMenu';
 import { WatchlistPanel } from './components/WatchlistPanel';
 import { BottomBar } from './components/BottomBar';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
@@ -149,6 +173,18 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
   const [activeTool, setActiveTool] = useState<DrawingTool>('crosshair');
   const [magnetMode, setMagnetMode] = useState<boolean>(false);
   const [drawingsByKey, setDrawingsByKey] = useState<Record<string, DrawingItem[]>>({});
+  const [alertsByKey, setAlertsByKey] = useState<Record<string, PriceAlert[]>>({});
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    entries: ContextMenuEntry[];
+  } | null>(null);
+  const [quickToast, setQuickToast] = useState<{
+    title: string;
+    detail?: string;
+    tone?: 'info' | 'alert';
+  } | null>(null);
+  const quickToastTimerRef = useRef<number | null>(null);
 
   const [priceScaleMode, setPriceScaleMode] = useState<PriceScaleMode>('normal');
   const [autoScale, setAutoScale] = useState<boolean>(true);
@@ -197,7 +233,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     saveLocalThemeHint(settings.theme, settings.colorScheme);
   }, [settings.theme, settings.colorScheme]);
 
-  // Global shortcuts: Ctrl+K (search), Ctrl+, (settings)
+  // Global shortcuts: Ctrl+K (search), Ctrl+, (settings), Alt+R (reset view)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -206,6 +242,10 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
       } else if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
         setSettingsOpen((prev) => !prev);
+      } else if (e.altKey && e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        setAutoScale(true);
+        chartRef.current?.fitContent();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -856,6 +896,51 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
 
   const drawingKey = `${market}:${symbol}`;
   const currentDrawings = drawingsByKey[drawingKey] ?? [];
+  const currentAlerts = useMemo(
+    () => (alertsByKey[drawingKey] ?? []).filter((a) => !a.triggered),
+    [alertsByKey, drawingKey]
+  );
+
+  const showQuickToast = useCallback(
+    (title: string, detail?: string, tone: 'info' | 'alert' = 'info', durationMs = 3200) => {
+      setQuickToast({ title, detail, tone });
+      if (quickToastTimerRef.current !== null) {
+        window.clearTimeout(quickToastTimerRef.current);
+      }
+      quickToastTimerRef.current = window.setTimeout(() => setQuickToast(null), durationMs);
+    },
+    []
+  );
+
+  const copyToClipboard = useCallback(
+    (text: string, label: string) => {
+      const done = () => showQuickToast(label, text, 'info', 2400);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(() => {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          done();
+        });
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        done();
+      }
+    },
+    [showQuickToast]
+  );
 
   const handleAddDrawing = useCallback(
     (item: DrawingItem) => {
@@ -871,6 +956,87 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     setDrawingsByKey((prev) => ({ ...prev, [drawingKey]: [] }));
   }, [drawingKey]);
 
+  const handleAddPriceAlert = useCallback(
+    (targetPrice: number) => {
+      const info = getSymbolInfo(symbol, market);
+      const refPrice =
+        tickers[symbol]?.price ??
+        (candles.length > 0 ? candles[candles.length - 1].close : targetPrice);
+      const direction: 'above' | 'below' = targetPrice >= refPrice ? 'above' : 'below';
+      const alert: PriceAlert = {
+        id: `al_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        symbol,
+        market,
+        price: targetPrice,
+        direction,
+        triggered: false,
+        createdAt: Date.now(),
+      };
+      setAlertsByKey((prev) => ({
+        ...prev,
+        [drawingKey]: [...(prev[drawingKey] ?? []), alert],
+      }));
+      const formatted = formatPrice(targetPrice, info.pricePrecision);
+      showQuickToast(
+        `已设置价格预警 · ${info.displayCode}`,
+        `${direction === 'above' ? '向上突破' : '向下跌破'} ${formatted} 时响铃提醒`,
+        'info',
+        3600
+      );
+    },
+    [candles, drawingKey, market, showQuickToast, symbol, tickers]
+  );
+
+  const handleClearPriceAlerts = useCallback(() => {
+    setAlertsByKey((prev) => ({ ...prev, [drawingKey]: [] }));
+    showQuickToast('已清除当前标的全部价格预警');
+  }, [drawingKey, showQuickToast]);
+
+  // Monitor live tickers and trigger crossed price alerts
+  useEffect(() => {
+    const newlyTriggered: { alert: PriceAlert; currentPrice: number }[] = [];
+    for (const list of Object.values(alertsByKey)) {
+      for (const alert of list) {
+        if (alert.triggered) continue;
+        const t = tickers[alert.symbol];
+        if (!t || !Number.isFinite(t.price) || t.price <= 0) continue;
+        const hit =
+          (alert.direction === 'above' && t.price >= alert.price) ||
+          (alert.direction === 'below' && t.price <= alert.price);
+        if (hit) {
+          newlyTriggered.push({ alert, currentPrice: t.price });
+        }
+      }
+    }
+    if (newlyTriggered.length === 0) return;
+
+    const hitIds = new Set(newlyTriggered.map((x) => x.alert.id));
+    setAlertsByKey((prev) => {
+      const next: Record<string, PriceAlert[]> = {};
+      for (const [k, list] of Object.entries(prev)) {
+        next[k] = list.map((a) => (hitIds.has(a.id) ? { ...a, triggered: true } : a));
+      }
+      return next;
+    });
+
+    playNewsAlertSound();
+    const first = newlyTriggered[0];
+    const info = getSymbolInfo(first.alert.symbol, first.alert.market);
+    const targetFmt = formatPrice(first.alert.price, info.pricePrecision);
+    const curFmt = formatPrice(first.currentPrice, info.pricePrecision);
+    const title = `🔔 价格预警触发 · ${info.displayCode}`;
+    const detail = `已${first.alert.direction === 'above' ? '向上突破' : '向下跌破'}目标价 ${targetFmt}（现价 ${curFmt}）`;
+    showQuickToast(title, detail, 'alert', 8000);
+
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      try {
+        new Notification(title, { body: detail, tag: first.alert.id });
+      } catch {
+        // ignore browser notification restrictions
+      }
+    }
+  }, [alertsByKey, showQuickToast, tickers]);
+
   const handleToolComplete = useCallback(() => {
     setActiveTool('crosshair');
   }, []);
@@ -879,8 +1045,323 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     setReloadNonce((n) => n + 1);
   }, []);
 
+  const handleChartContextMenu = useCallback(
+    (payload: ChartContextMenuPayload) => {
+      const info = getSymbolInfo(symbol, market);
+      const formattedPrice =
+        payload.price !== null ? formatPrice(payload.price, info.pricePrecision) : null;
+
+      const entries: ContextMenuEntry[] = [
+        {
+          type: 'header',
+          label: formattedPrice
+            ? `${info.displayCode} · ${timeframe.toUpperCase()} · ${formattedPrice}`
+            : `${info.displayCode} · ${timeframe.toUpperCase()}`,
+        },
+        {
+          type: 'item',
+          label: '重置图表视图',
+          shortcut: 'Alt+R',
+          icon: <Maximize2 size={14} />,
+          onClick: () => {
+            setAutoScale(true);
+            chartRef.current?.fitContent();
+          },
+        },
+        {
+          type: 'item',
+          label: '刷新实时行情',
+          icon: <RefreshCw size={14} />,
+          onClick: handleRefresh,
+        },
+      ];
+
+      if (payload.price !== null && formattedPrice) {
+        const clickedPrice = payload.price;
+        entries.push(
+          { type: 'divider' },
+          {
+            type: 'item',
+            label: `复制价格 ${formattedPrice}`,
+            icon: <Copy size={14} />,
+            onClick: () => copyToClipboard(formattedPrice, `已复制 ${info.displayCode} 价格`),
+          },
+          {
+            type: 'item',
+            label: `在 ${formattedPrice} 添加水平线`,
+            icon: <Minus size={14} />,
+            onClick: () => {
+              handleAddDrawing({
+                id: `hl_${Date.now()}`,
+                type: 'hline',
+                price: clickedPrice,
+                color: '#2962ff',
+              });
+              showQuickToast(`已添加支撑/阻力线 · ${formattedPrice}`);
+            },
+          },
+          {
+            type: 'item',
+            label: `在 ${formattedPrice} 添加价格预警`,
+            icon: <Bell size={14} />,
+            onClick: () => handleAddPriceAlert(clickedPrice),
+          }
+        );
+      }
+
+      if (currentAlerts.length > 0) {
+        entries.push({
+          type: 'item',
+          label: `清除全部价格预警 (${currentAlerts.length})`,
+          icon: <BellOff size={14} />,
+          danger: true,
+          onClick: handleClearPriceAlerts,
+        });
+      }
+
+      entries.push(
+        { type: 'divider' },
+        {
+          type: 'item',
+          label: '十字光标',
+          icon: <Crosshair size={14} />,
+          checked: activeTool === 'crosshair',
+          onClick: () => setActiveTool('crosshair'),
+        },
+        {
+          type: 'item',
+          label: '画趋势线',
+          icon: <TrendingUp size={14} />,
+          checked: activeTool === 'trendline',
+          onClick: () => setActiveTool('trendline'),
+        },
+        {
+          type: 'item',
+          label: '涨跌幅测距尺',
+          icon: <Ruler size={14} />,
+          checked: activeTool === 'measure',
+          onClick: () => setActiveTool('measure'),
+        },
+        {
+          type: 'item',
+          label: '磁铁吸附 (OHLC)',
+          icon: <Magnet size={14} />,
+          checked: magnetMode,
+          onClick: () => setMagnetMode((m) => !m),
+        }
+      );
+
+      if (currentDrawings.length > 0) {
+        entries.push({
+          type: 'item',
+          label: `移除全部画线 (${currentDrawings.length})`,
+          icon: <Trash2 size={14} />,
+          danger: true,
+          onClick: () => {
+            handleClearDrawings();
+            showQuickToast('已清除当前标的全部画线');
+          },
+        });
+      }
+
+      entries.push(
+        { type: 'divider' },
+        { type: 'header', label: '图表样式与坐标' },
+        {
+          type: 'item',
+          label: '蜡烛图',
+          icon: <BarChart2 size={14} />,
+          checked: chartType === 'candlestick',
+          onClick: () => setChartType('candlestick'),
+        },
+        {
+          type: 'item',
+          label: '空心蜡烛',
+          icon: <BarChart2 size={14} />,
+          checked: chartType === 'hollow',
+          onClick: () => setChartType('hollow'),
+        },
+        {
+          type: 'item',
+          label: '折线图',
+          icon: <LineChart size={14} />,
+          checked: chartType === 'line',
+          onClick: () => setChartType('line'),
+        },
+        {
+          type: 'item',
+          label: '面积图',
+          icon: <Activity size={14} />,
+          checked: chartType === 'area',
+          onClick: () => setChartType('area'),
+        },
+        { type: 'divider' },
+        {
+          type: 'item',
+          label: '对数坐标 (Log)',
+          checked: priceScaleMode === 'log',
+          onClick: () => setPriceScaleMode((m) => (m === 'log' ? 'normal' : 'log')),
+        },
+        {
+          type: 'item',
+          label: '百分比坐标 (%)',
+          checked: priceScaleMode === 'percent',
+          onClick: () => setPriceScaleMode((m) => (m === 'percent' ? 'normal' : 'percent')),
+        },
+        {
+          type: 'item',
+          label: '自动缩放 (Auto)',
+          checked: autoScale,
+          onClick: () => setAutoScale((a) => !a),
+        },
+        { type: 'divider' },
+        {
+          type: 'item',
+          label: `AI 深度诊断 ${info.displayCode}`,
+          icon: <Sparkles size={14} />,
+          onClick: () => setAiDeskOpen(true),
+        },
+        {
+          type: 'item',
+          label: '导出图表快照 (PNG)',
+          icon: <Camera size={14} />,
+          onClick: () => chartRef.current?.downloadScreenshot(),
+        },
+        {
+          type: 'item',
+          label: '图表设置...',
+          shortcut: 'Ctrl+,',
+          icon: <Settings size={14} />,
+          onClick: () => handleOpenSettings('appearance'),
+        }
+      );
+
+      setContextMenu({
+        x: payload.clientX,
+        y: payload.clientY,
+        entries,
+      });
+    },
+    [
+      activeTool,
+      autoScale,
+      chartType,
+      copyToClipboard,
+      currentAlerts.length,
+      currentDrawings.length,
+      handleAddDrawing,
+      handleAddPriceAlert,
+      handleClearDrawings,
+      handleClearPriceAlerts,
+      handleOpenSettings,
+      handleRefresh,
+      magnetMode,
+      market,
+      priceScaleMode,
+      showQuickToast,
+      symbol,
+      timeframe,
+    ]
+  );
+
+  const handleWatchlistRowContextMenu = useCallback(
+    (e: React.MouseEvent, item: SymbolInfo) => {
+      const t = tickers[item.symbol];
+      const priceText = t ? formatPrice(t.price, item.pricePrecision) : '';
+      const chgText = t
+        ? `${t.changePercent24h >= 0 ? '+' : ''}${t.changePercent24h.toFixed(2)}%`
+        : '';
+      const isMonitored = newsConfig.targets.some(
+        (x) => x.symbol === item.symbol && x.market === item.market
+      );
+
+      const entries: ContextMenuEntry[] = [
+        { type: 'header', label: `${item.displayCode} · ${item.name}` },
+        {
+          type: 'item',
+          label: '打开 K 线图表',
+          icon: <LineChart size={14} />,
+          onClick: () => handleSelectSymbol(item.symbol, item.market),
+        },
+        {
+          type: 'item',
+          label: priceText ? `复制代码与最新价 (${priceText})` : '复制标的代码',
+          icon: <Copy size={14} />,
+          onClick: () => {
+            const payload = priceText
+              ? `${item.displayCode} ${priceText} (${chgText})`
+              : item.displayCode;
+            copyToClipboard(payload, `已复制 ${item.displayCode}`);
+          },
+        },
+        { type: 'divider' },
+        {
+          type: 'item',
+          label: isMonitored ? '移出新闻监控目标' : '加入新闻监控目标',
+          icon: <Radio size={14} />,
+          checked: isMonitored,
+          onClick: () => {
+            const nextTargets = isMonitored
+              ? newsConfig.targets.filter(
+                  (x) => !(x.symbol === item.symbol && x.market === item.market)
+                )
+              : [...newsConfig.targets, { symbol: item.symbol, market: item.market }];
+            handleUpdateNewsConfig({ targets: nextTargets });
+            showQuickToast(
+              isMonitored
+                ? `已从新闻监控移出 ${item.displayCode}`
+                : `已加入新闻监控目标 · ${item.displayCode}`
+            );
+          },
+        },
+        {
+          type: 'item',
+          label: 'AI 盘面诊断该标的',
+          icon: <Sparkles size={14} />,
+          onClick: () => {
+            handleSelectSymbol(item.symbol, item.market);
+            setAiDeskOpen(true);
+          },
+        },
+        {
+          type: 'item',
+          label: 'Jev 立即扫描该标的',
+          icon: <Zap size={14} />,
+          onClick: () => handleJevScanWatchlist([item]),
+        },
+      ];
+
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        entries,
+      });
+    },
+    [
+      copyToClipboard,
+      handleJevScanWatchlist,
+      handleSelectSymbol,
+      handleUpdateNewsConfig,
+      newsConfig.targets,
+      showQuickToast,
+      tickers,
+    ]
+  );
+
+  const handleGlobalContextMenu = useCallback((e: React.MouseEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      target.closest('input, textarea, [contenteditable="true"], .tv-ai-markdown')
+    ) {
+      return;
+    }
+    e.preventDefault();
+    setContextMenu(null);
+  }, []);
+
   return (
-    <div className="tv-app">
+    <div className="tv-app" onContextMenu={handleGlobalContextMenu}>
       <TopToolbar
         market={market}
         symbol={symbol}
@@ -951,8 +1432,10 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
             activeTool={activeTool}
             magnetMode={magnetMode}
             drawings={currentDrawings}
+            alerts={currentAlerts}
             onAddDrawing={handleAddDrawing}
             onToolComplete={handleToolComplete}
+            onChartContextMenu={handleChartContextMenu}
             onRetry={handleRefresh}
           />
 
@@ -999,6 +1482,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
                 jevScanning={jevScanningWatchlist}
                 onScanRegimes={handleJevScanWatchlist}
                 onSelectSymbol={handleSelectSymbol}
+                onRowContextMenu={handleWatchlistRowContextMenu}
               />
             ) : (
               <NewsMonitorPanel
@@ -1055,6 +1539,22 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
             {breakingToast.title}
           </a>
         </div>
+      )}
+
+      {quickToast && (
+        <div className={`tv-quick-toast ${quickToast.tone === 'alert' ? 'alert' : ''}`}>
+          <div className="tv-quick-toast-title">{quickToast.title}</div>
+          {quickToast.detail && <div className="tv-quick-toast-detail">{quickToast.detail}</div>}
+        </div>
+      )}
+
+      {contextMenu && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          entries={contextMenu.entries}
+          onClose={() => setContextMenu(null)}
+        />
       )}
 
       <SymbolSearchModal

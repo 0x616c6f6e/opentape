@@ -32,6 +32,7 @@ import {
   getTimeframeSeconds,
   IndicatorConfig,
   MarketType,
+  PriceAlert,
   PriceScaleMode,
   ThemeMode,
   Timeframe,
@@ -49,6 +50,13 @@ export interface ChartCanvasHandle {
   fitContent: () => void;
   setVisibleBars: (bars: number | 'all') => void;
   downloadScreenshot: () => void;
+}
+
+export interface ChartContextMenuPayload {
+  clientX: number;
+  clientY: number;
+  price: number | null;
+  time: number | null;
 }
 
 interface ChartCanvasProps {
@@ -71,8 +79,10 @@ interface ChartCanvasProps {
   activeTool: DrawingTool;
   magnetMode: boolean;
   drawings: DrawingItem[];
+  alerts: PriceAlert[];
   onAddDrawing: (item: DrawingItem) => void;
   onToolComplete: () => void;
+  onChartContextMenu: (payload: ChartContextMenuPayload) => void;
   onRetry: () => void;
 }
 
@@ -147,8 +157,10 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(
       activeTool,
       magnetMode,
       drawings,
+      alerts,
       onAddDrawing,
       onToolComplete,
+      onChartContextMenu,
       onRetry,
     },
     ref
@@ -168,6 +180,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(
     }>({});
 
     const priceLinesRef = useRef<IPriceLine[]>([]);
+    const alertLinesRef = useRef<IPriceLine[]>([]);
     const candlesRef = useRef<Candle[]>([]);
     const candleMapRef = useRef<Map<number, Candle>>(new Map());
     const indicatorMapsRef = useRef<{
@@ -476,6 +489,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(
         chart.removeSeries(mainSeriesRef.current);
         mainSeriesRef.current = null;
         priceLinesRef.current = [];
+        alertLinesRef.current = [];
       }
 
       const minMove = Math.pow(10, -info.pricePrecision);
@@ -654,7 +668,35 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(
         }
       }
       setOverlayTick((t) => t + 1);
-    }, [drawings, chartType, colors, info.pricePrecision]);
+    }, [drawings, chartType, colors, info.pricePrecision, showPriceLine]);
+
+    // Sync active price alert lines on mainSeries
+    useEffect(() => {
+      const main = mainSeriesRef.current;
+      if (!main) return;
+
+      for (const pl of alertLinesRef.current) {
+        try {
+          main.removePriceLine(pl);
+        } catch {
+          // ignore
+        }
+      }
+      alertLinesRef.current = [];
+
+      for (const alert of alerts) {
+        if (alert.triggered) continue;
+        const pl = main.createPriceLine({
+          price: alert.price,
+          color: '#f59e0b',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: true,
+          title: alert.direction === 'above' ? '🔔 突破预警' : '🔔 跌破预警',
+        });
+        alertLinesRef.current.push(pl);
+      }
+    }, [alerts, chartType, colors, info.pricePrecision, showPriceLine]);
 
     // Imperative handle for smooth real-time ticks & toolbar actions
     useImperativeHandle(
@@ -922,6 +964,43 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(
       if (pt) setDraftHover(pt);
     };
 
+    const handleContextMenu = (e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (draftStart) {
+        setDraftStart(null);
+        setDraftHover(null);
+      }
+
+      const chart = chartRef.current;
+      const main = mainSeriesRef.current;
+      const el = containerRef.current;
+      let price: number | null = null;
+      let time: number | null = null;
+
+      if (chart && main && el) {
+        const rect = el.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        const rawPrice = main.coordinateToPrice(y);
+        if (rawPrice !== null && Number.isFinite(Number(rawPrice))) {
+          price = Number(rawPrice);
+        }
+        const rawTime = chart.timeScale().coordinateToTime(x);
+        if (typeof rawTime === 'number') {
+          time = rawTime;
+        }
+      }
+
+      onChartContextMenu({
+        clientX: e.clientX,
+        clientY: e.clientY,
+        price,
+        time,
+      });
+    };
+
     // Build SVG elements for trendlines and measure boxes (recomputed on overlayTick)
     const svgElements = useMemo(() => {
       void overlayTick;
@@ -1036,7 +1115,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(
     const candlePct = c && c.open > 0 ? (candleChange / c.open) * 100 : 0;
 
     return (
-      <div className="tv-chart-stage">
+      <div className="tv-chart-stage" onContextMenu={handleContextMenu}>
         <div ref={containerRef} className="tv-chart-container" />
 
         {/* Floating TradingView-style OHLCV + Indicator Legend */}

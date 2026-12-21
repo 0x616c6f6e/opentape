@@ -24,6 +24,7 @@ interface WatchlistPanelProps {
   jevScanning: boolean;
   onScanRegimes: (items: SymbolInfo[]) => void;
   onSelectSymbol: (symbol: string, market: MarketType) => void;
+  onRowContextMenu?: (e: React.MouseEvent, item: SymbolInfo) => void;
 }
 
 export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
@@ -36,6 +37,7 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
   jevScanning,
   onScanRegimes,
   onSelectSymbol,
+  onRowContextMenu,
 }) => {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<WatchlistFilter>('all');
@@ -103,6 +105,11 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
         key={`${item.market}:${item.symbol}`}
         className={`tv-wl-row ${isSelected ? 'active' : ''}`}
         onClick={() => onSelectSymbol(item.symbol, item.market)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onRowContextMenu?.(e, item);
+        }}
       >
         <div className="tv-wl-sym">
           <span className="tv-wl-pair">

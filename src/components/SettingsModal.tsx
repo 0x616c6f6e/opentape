@@ -13,13 +13,19 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  AI_PROVIDER_IDS,
   AI_PROVIDER_PRESETS,
+  AI_PROVIDER_SECRET_MAP,
   AI_TIERS,
+  AIModuleId,
   AIProtocol,
   AIProviderPreset,
   AppSettings,
   DEFAULT_SETTINGS,
+  getDefaultModelForProviderModule,
+  isProviderKeyConfigured,
   ProxyTestResult,
+  resolveAIModuleEndpoint,
   testProxyConnectivity,
 } from '../types/settings';
 import { fetchAvailableAIModels, testAIConnection } from '../services/aiAnalysisService';
@@ -59,6 +65,33 @@ const REFRESH_OPTIONS = [
   { label: '仅手动', value: 0 },
 ];
 
+const EMPTY_DRAFTS: Record<SecretFieldName, string> = {
+  finnhubKey: '',
+  aiApiKey: '',
+  aiKeyOpenai: '',
+  aiKeySub2api: '',
+  aiKeyGemini: '',
+  aiKeyDeepseek: '',
+  aiKeyCustom: '',
+  jevApiKey: '',
+  proxyUrl: '',
+};
+
+const MODULE_META_LIST: Array<{
+  id: AIModuleId;
+  badge: string;
+  desc: string;
+  isTranslator?: boolean;
+}> = [
+  ...AI_TIERS.map((t) => ({ id: t.id as AIModuleId, badge: t.shortLabel, desc: t.desc })),
+  {
+    id: 'translator',
+    badge: '🌐 翻译模型',
+    desc: '专职将英文推理结果精准译为中文财经术语（推荐 DeepSeek 或轻量极速模型）',
+    isTranslator: true,
+  },
+];
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   initialTab = 'appearance',
@@ -75,13 +108,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ProxyTestResult | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
+  const [editingProvider, setEditingProvider] = useState<AIProviderPreset>(
+    settings.aiProvider || 'openai'
+  );
   const [aiTesting, setAiTesting] = useState(false);
   const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [fetchingModels, setFetchingModels] = useState(false);
-  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
-  const [activeModelSlot, setActiveModelSlot] = useState<
-    'aiModelFast' | 'aiModelStandard' | 'aiModelDeep' | 'aiModelFlagship' | 'aiModelTranslator'
-  >('aiModelStandard');
+  const [fetchingModelsProvider, setFetchingModelsProvider] = useState<AIProviderPreset | null>(null);
+  const [fetchedModelsByProvider, setFetchedModelsByProvider] = useState<
+    Partial<Record<AIProviderPreset, string[]>>
+  >({});
+  const [activeModuleSlot, setActiveModuleSlot] = useState<AIModuleId>('L2');
   const [slotTestStatus, setSlotTestStatus] = useState<
     Record<string, { testing?: boolean; ok?: boolean; text?: string }>
   >({});
@@ -89,12 +125,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [jevTestMsg, setJevTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Local draft inputs for secrets (cleared immediately after encrypted save to server!)
-  const [drafts, setDrafts] = useState<Record<SecretFieldName, string>>({
-    finnhubKey: '',
-    aiApiKey: '',
-    jevApiKey: '',
-    proxyUrl: '',
-  });
+  const [drafts, setDrafts] = useState<Record<SecretFieldName, string>>({ ...EMPTY_DRAFTS });
   const [savingField, setSavingField] = useState<SecretFieldName | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -102,16 +133,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (open) {
       setTab(initialTab);
+      setEditingProvider(settings.aiProvider || 'openai');
       setTestResult(null);
       setTestError(null);
       setAiTestMsg(null);
-      setFetchedModels([]);
       setSlotTestStatus({});
       setJevTestMsg(null);
       setSavedNotice(null);
       setSaveError(null);
-      setDrafts({ finnhubKey: '', aiApiKey: '', jevApiKey: '', proxyUrl: '' });
+      setDrafts({ ...EMPTY_DRAFTS });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialTab]);
 
   useEffect(() => {
@@ -194,39 +226,121 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleSelectAIPreset = (presetId: AIProviderPreset) => {
-    const meta = AI_PROVIDER_PRESETS[presetId];
-    setAiTestMsg(null);
-    setFetchedModels([]);
-    setSlotTestStatus({});
+  const getProviderChannel = (pid: AIProviderPreset) =>
+    settings.aiProviders?.[pid] ?? {
+      baseUrl: AI_PROVIDER_PRESETS[pid].defaultBaseUrl,
+      protocol: 'auto' as AIProtocol,
+    };
+
+  const getProviderSecretStatus = (pid: AIProviderPreset) => {
+    const field = AI_PROVIDER_SECRET_MAP[pid];
+    const direct = secretStatus[field];
+    if (direct?.configured) return direct;
+    if (pid === settings.aiProvider && secretStatus.aiApiKey.configured) {
+      return secretStatus.aiApiKey;
+    }
+    return direct ?? { configured: false, masked: '' };
+  };
+
+  const updateProviderChannel = (
+    pid: AIProviderPreset,
+    patch: { baseUrl?: string; protocol?: AIProtocol }
+  ) => {
+    const cur = getProviderChannel(pid);
+    const nextChannel = { ...cur, ...patch };
+    const nextProviders = {
+      ...settings.aiProviders,
+      [pid]: nextChannel,
+    };
+    const updatePatch: Partial<AppSettings> = {
+      aiProviders: nextProviders,
+    };
+    if (pid === settings.aiProvider) {
+      updatePatch.aiBaseUrl = nextChannel.baseUrl;
+      updatePatch.aiProtocol = nextChannel.protocol;
+    }
+    onUpdate(updatePatch);
+  };
+
+  const updateModuleSlot = (
+    moduleId: AIModuleId,
+    patch: { provider?: AIProviderPreset; model?: string }
+  ) => {
+    const cur = resolveAIModuleEndpoint(settings, moduleId);
+    const nextProvider = patch.provider ?? cur.provider;
+    const nextModel =
+      patch.model !== undefined
+        ? patch.model
+        : patch.provider && patch.provider !== cur.provider
+        ? getDefaultModelForProviderModule(patch.provider, moduleId)
+        : cur.model;
+
+    const nextModules = {
+      ...settings.aiModules,
+      [moduleId]: { provider: nextProvider, model: nextModel },
+    };
+
+    const legacyMirror: Partial<AppSettings> = {};
+    if (moduleId === 'L1') legacyMirror.aiModelFast = nextModel;
+    else if (moduleId === 'L2') {
+      legacyMirror.aiModelStandard = nextModel;
+      legacyMirror.aiModel = nextModel;
+    } else if (moduleId === 'L3') legacyMirror.aiModelDeep = nextModel;
+    else if (moduleId === 'L4') legacyMirror.aiModelFlagship = nextModel;
+    else legacyMirror.aiModelTranslator = nextModel;
+
     onUpdate({
-      aiProvider: presetId,
-      aiProtocol: 'auto',
-      aiBaseUrl: meta.defaultBaseUrl,
-      aiModel: meta.tierDefaults.aiModelStandard,
-      ...meta.tierDefaults,
+      aiModules: nextModules,
+      ...legacyMirror,
     });
   };
 
-  const handleTestModelSlot = async (slotKey: string, modelName: string) => {
-    const targetModel = modelName.trim();
-    if (!targetModel) return;
-    setSlotTestStatus((prev) => ({ ...prev, [slotKey]: { testing: true } }));
+  const handleApplyProviderToAllModules = (pid: AIProviderPreset) => {
+    const td = AI_PROVIDER_PRESETS[pid].tierDefaults;
+    const ch = getProviderChannel(pid);
+    setSlotTestStatus({});
+    onUpdate({
+      aiProvider: pid,
+      aiBaseUrl: ch.baseUrl,
+      aiProtocol: ch.protocol,
+      aiModel: td.aiModelStandard,
+      ...td,
+      aiModules: {
+        L1: { provider: pid, model: td.aiModelFast },
+        L2: { provider: pid, model: td.aiModelStandard },
+        L3: { provider: pid, model: td.aiModelDeep },
+        L4: { provider: pid, model: td.aiModelFlagship },
+        translator: { provider: pid, model: td.aiModelTranslator },
+      },
+    });
+    setSavedNotice(`已将 L1 / L2 / L3 / L4 / 翻译 5 个模块全部切换为 ${AI_PROVIDER_PRESETS[pid].name}`);
+  };
+
+  const handleTestModuleSlot = async (moduleId: AIModuleId) => {
+    const ep = resolveAIModuleEndpoint(settings, moduleId);
+    if (!ep.model) return;
+    const keyField = AI_PROVIDER_SECRET_MAP[ep.provider];
+    setSlotTestStatus((prev) => ({ ...prev, [moduleId]: { testing: true } }));
     try {
       const res = await testAIConnection({
-        aiBaseUrl: settings.aiBaseUrl,
-        aiModel: targetModel,
-        aiApiKey: drafts.aiApiKey.trim(),
-        aiProtocol: settings.aiProtocol,
+        aiProvider: ep.provider,
+        aiBaseUrl: ep.baseUrl,
+        aiModel: ep.model,
+        aiApiKey: drafts[keyField].trim(),
+        aiProtocol: ep.protocol,
       });
       setSlotTestStatus((prev) => ({
         ...prev,
-        [slotKey]: { testing: false, ok: true, text: `✓ ${res.ms}ms` },
+        [moduleId]: {
+          testing: false,
+          ok: true,
+          text: `✓ ${ep.providerShortName} · ${res.model} (${res.ms}ms)`,
+        },
       }));
     } catch (err) {
       setSlotTestStatus((prev) => ({
         ...prev,
-        [slotKey]: {
+        [moduleId]: {
           testing: false,
           ok: false,
           text: err instanceof Error ? err.message : '测试失败',
@@ -235,38 +349,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleFetchModels = async () => {
-    setFetchingModels(true);
+  const handleFetchModelsForProvider = async (pid: AIProviderPreset) => {
+    const ch = getProviderChannel(pid);
+    const keyField = AI_PROVIDER_SECRET_MAP[pid];
+    setFetchingModelsProvider(pid);
     setAiTestMsg(null);
     try {
       const list = await fetchAvailableAIModels({
-        aiBaseUrl: settings.aiBaseUrl,
-        aiApiKey: drafts.aiApiKey.trim(),
+        aiProvider: pid,
+        aiBaseUrl: ch.baseUrl,
+        aiApiKey: drafts[keyField].trim(),
       });
-      setFetchedModels(list.slice(0, 24));
+      setFetchedModelsByProvider((prev) => ({ ...prev, [pid]: list.slice(0, 30) }));
       if (list.length === 0) {
-        setAiTestMsg({ ok: false, text: '该接口未返回可用模型列表，请手动填写模型名' });
+        setAiTestMsg({
+          ok: false,
+          text: `${AI_PROVIDER_PRESETS[pid].name} 未返回可用模型列表，请手动填写模型名`,
+        });
+      } else {
+        setAiTestMsg({
+          ok: true,
+          text: `已从 ${AI_PROVIDER_PRESETS[pid].name} 拉取 ${list.length} 个可用模型`,
+        });
       }
     } catch (err) {
-      setAiTestMsg({ ok: false, text: err instanceof Error ? err.message : '拉取模型列表失败' });
+      setAiTestMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : '拉取模型列表失败',
+      });
     } finally {
-      setFetchingModels(false);
+      setFetchingModelsProvider(null);
     }
   };
 
-  const handleTestAI = async () => {
+  const handleTestProviderChannel = async (pid: AIProviderPreset) => {
+    const ch = getProviderChannel(pid);
+    const keyField = AI_PROVIDER_SECRET_MAP[pid];
+    const probeModel = AI_PROVIDER_PRESETS[pid].defaultModel;
     setAiTesting(true);
     setAiTestMsg(null);
     try {
       const res = await testAIConnection({
-        aiBaseUrl: settings.aiBaseUrl,
-        aiModel: settings.aiModelStandard || settings.aiModel,
-        aiApiKey: drafts.aiApiKey.trim(),
-        aiProtocol: settings.aiProtocol,
+        aiProvider: pid,
+        aiBaseUrl: ch.baseUrl,
+        aiModel: probeModel,
+        aiApiKey: drafts[keyField].trim(),
+        aiProtocol: ch.protocol,
       });
-      setAiTestMsg({ ok: true, text: `连通成功 · L2 模型 ${res.model} (${res.ms}ms)` });
+      setAiTestMsg({
+        ok: true,
+        text: `${AI_PROVIDER_PRESETS[pid].name} 连通成功 · ${res.model} (${res.ms}ms)`,
+      });
     } catch (err) {
-      setAiTestMsg({ ok: false, text: err instanceof Error ? err.message : 'AI 接口连接失败' });
+      setAiTestMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'AI 接口连接失败',
+      });
     } finally {
       setAiTesting(false);
     }
@@ -806,247 +944,347 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                {/* System 2: DeepSeek / Gemini / OpenAI GPT */}
-                <div className="tv-setting-block">
-                  <div className="tv-setting-label">
-                    System 2 · 深度分析大模型（盘面简报 & 新闻深度解读）
-                  </div>
-                  <div className="tv-setting-desc">
-                    已预留 DeepSeek、Gemini、OpenAI GPT 及自定义/Ollama，Key 仅归属你当前 Google 账号
-                  </div>
+                {/* System 2: Multi-Provider Key Pool + Independent Module Routing */}
+                {(() => {
+                  const activeMeta = AI_PROVIDER_PRESETS[editingProvider];
+                  const activeKeyField = AI_PROVIDER_SECRET_MAP[editingProvider];
+                  const activeKeyStatus = getProviderSecretStatus(editingProvider);
+                  const activeChannel = getProviderChannel(editingProvider);
+                  const activeFetched = fetchedModelsByProvider[editingProvider] ?? [];
 
-                  <div className="tv-scheme-grid">
-                    {(Object.keys(AI_PROVIDER_PRESETS) as AIProviderPreset[]).map((pid) => {
-                      const meta = AI_PROVIDER_PRESETS[pid];
-                      return (
-                        <button
-                          key={pid}
-                          className={`tv-scheme-card ${settings.aiProvider === pid ? 'active' : ''}`}
-                          onClick={() => handleSelectAIPreset(pid)}
-                        >
-                          <div className="tv-scheme-name">{meta.name}</div>
-                          <div className="tv-scheme-sub">{meta.tagline}</div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                  return (
+                    <>
+                      <div className="tv-setting-block">
+                        <div className="tv-setting-label">
+                          第一步 · AI 服务商密钥库（支持同时配置多个服务商）
+                        </div>
+                        <div className="tv-setting-desc">
+                          每个服务商的 API Key、Base URL 与协议各自独立加密保存；点选下方卡片配置对应密钥，不会覆盖各模块分配
+                        </div>
 
-                <div className="tv-setting-block">
-                  <div className="tv-setting-label">
-                    API Key
-                    {secretStatus.aiApiKey.configured && (
-                      <span className="tv-server-key-badge">
-                        ✓ 已保存 ({secretStatus.aiApiKey.masked})
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-                    <input
-                      className="tv-input"
-                      type="password"
-                      value={drafts.aiApiKey}
-                      onChange={(e) => setDrafts((p) => ({ ...p, aiApiKey: e.target.value }))}
-                      placeholder={
-                        secretStatus.aiApiKey.configured
-                          ? '已加密保存（输入新 Key 点击保存可覆盖）'
-                          : `粘贴 ${AI_PROVIDER_PRESETS[settings.aiProvider].name} API Key...`
-                      }
-                    />
-                    <button
-                      className="tv-btn tv-btn-primary"
-                      style={{ height: 32, padding: '0 12px' }}
-                      disabled={!drafts.aiApiKey.trim() || savingField === 'aiApiKey'}
-                      onClick={() => commitSecret('aiApiKey')}
-                    >
-                      保存
-                    </button>
-                    {secretStatus.aiApiKey.configured && (
-                      <button
-                        className="tv-btn tv-btn-icon"
-                        style={{ height: 32, width: 32 }}
-                        onClick={() => clearSecret('aiApiKey')}
-                        title="清除已保存 AI Key"
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    )}
-                    <button
-                      className="tv-btn active"
-                      style={{ height: 32, padding: '0 10px' }}
-                      disabled={aiTesting}
-                      onClick={handleTestAI}
-                    >
-                      {aiTesting ? '测试中' : '测试'}
-                    </button>
-                  </div>
-                  {AI_PROVIDER_PRESETS[settings.aiProvider].needsProxyHint && (
-                    <div className="tv-setting-desc" style={{ marginTop: 4 }}>
-                      提示：{AI_PROVIDER_PRESETS[settings.aiProvider].needsProxyHint}
-                    </div>
-                  )}
-                  {aiTestMsg && (
-                    <div
-                      className={`tv-probe-box ${aiTestMsg.ok ? '' : 'error'}`}
-                      style={{ color: aiTestMsg.ok ? '#26a69a' : undefined }}
-                    >
-                      {aiTestMsg.ok ? '✓ ' : '✕ '}
-                      {aiTestMsg.text}
-                    </div>
-                  )}
-                </div>
-
-                <div className="tv-setting-block">
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <div>
-                      <div className="tv-setting-label">4 级任务模型分层 + 独立翻译模型</div>
-                      <div className="tv-setting-desc">
-                        先点选下方任意输入框，再点「拉取模型」里的标签即可一键填入对应档位
+                        <div className="tv-provider-pool-grid">
+                          {AI_PROVIDER_IDS.map((pid) => {
+                            const meta = AI_PROVIDER_PRESETS[pid];
+                            const keySt = getProviderSecretStatus(pid);
+                            const isSelected = editingProvider === pid;
+                            return (
+                              <button
+                                key={pid}
+                                className={`tv-provider-pill-card ${isSelected ? 'active' : ''}`}
+                                onClick={() => {
+                                  setEditingProvider(pid);
+                                  setAiTestMsg(null);
+                                }}
+                              >
+                                <div className="tv-provider-pill-top">
+                                  <span className="tv-provider-pill-name">{meta.name}</span>
+                                  {keySt.configured ? (
+                                    <span className="tv-provider-key-dot on">✓ 已配 Key</span>
+                                  ) : pid === 'custom' ? (
+                                    <span className="tv-provider-key-dot">可免密</span>
+                                  ) : (
+                                    <span className="tv-provider-key-dot">未配置</span>
+                                  )}
+                                </div>
+                                <div className="tv-provider-pill-sub">{meta.tagline}</div>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
-                    </div>
-                    <button
-                      className="tv-btn active"
-                      style={{ height: 30, padding: '0 10px', flexShrink: 0 }}
-                      disabled={fetchingModels}
-                      onClick={handleFetchModels}
-                      title="从当前 API 实时拉取你的 Key 可用的对话模型"
-                    >
-                      {fetchingModels ? '拉取中...' : '拉取可用模型'}
-                    </button>
-                  </div>
 
-                  <div className="tv-tier-config-grid">
-                    {AI_TIERS.map((tier) => {
-                      const val = settings[tier.settingKey];
-                      const isFocused = activeModelSlot === tier.settingKey;
-                      const st = slotTestStatus[tier.settingKey];
-                      return (
-                        <div
-                          key={tier.id}
-                          className={`tv-tier-slot ${isFocused ? 'focused' : ''}`}
-                          onClick={() => setActiveModelSlot(tier.settingKey)}
-                        >
-                          <div className="tv-tier-slot-head">
-                            <span className="tv-tier-slot-badge">{tier.shortLabel}</span>
-                            <span className="tv-tier-slot-desc">{tier.desc}</span>
-                          </div>
-                          <div style={{ display: 'flex', gap: 6, marginTop: 5 }}>
-                            <input
-                              className="tv-input"
-                              style={{ height: 30 }}
-                              value={val}
-                              onFocus={() => setActiveModelSlot(tier.settingKey)}
-                              onChange={(e) => {
-                                const nextVal = e.target.value;
-                                onUpdate(
-                                  tier.settingKey === 'aiModelStandard'
-                                    ? { aiModelStandard: nextVal, aiModel: nextVal }
-                                    : { [tier.settingKey]: nextVal }
-                                );
-                              }}
-                            />
+                      {/* Selected Provider Editor Box */}
+                      <div className="tv-provider-editor-box">
+                        <div className="tv-provider-editor-head">
+                          <span className="tv-setting-label">
+                            正在配置：{activeMeta.name}
+                            {activeKeyStatus.configured && (
+                              <span className="tv-server-key-badge">
+                                ✓ 已加密保存 ({activeKeyStatus.masked})
+                              </span>
+                            )}
+                          </span>
+                          <button
+                            className="tv-preset-chip"
+                            onClick={() => handleApplyProviderToAllModules(editingProvider)}
+                            title="快捷操作：把 L1/L2/L3/L4/翻译 全部设为当前服务商"
+                          >
+                            全部 5 个模块套用 {activeMeta.shortName}
+                          </button>
+                        </div>
+
+                        <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                          <input
+                            className="tv-input"
+                            type="password"
+                            value={drafts[activeKeyField]}
+                            onChange={(e) =>
+                              setDrafts((p) => ({ ...p, [activeKeyField]: e.target.value }))
+                            }
+                            placeholder={
+                              activeKeyStatus.configured
+                                ? `已加密保存（输入新的 ${activeMeta.shortName} Key 点保存可覆盖）`
+                                : `粘贴 ${activeMeta.name} API Key...`
+                            }
+                          />
+                          <button
+                            className="tv-btn tv-btn-primary"
+                            style={{ height: 32, padding: '0 12px' }}
+                            disabled={
+                              !drafts[activeKeyField].trim() || savingField === activeKeyField
+                            }
+                            onClick={() => commitSecret(activeKeyField)}
+                          >
+                            保存
+                          </button>
+                          {activeKeyStatus.configured && (
                             <button
-                              className="tv-btn active"
-                              style={{ height: 30, padding: '0 10px', fontSize: 11.5 }}
-                              disabled={Boolean(st?.testing) || !val.trim()}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleTestModelSlot(tier.settingKey, val);
-                              }}
+                              className="tv-btn tv-btn-icon"
+                              style={{ height: 32, width: 32 }}
+                              onClick={() => clearSecret(activeKeyField)}
+                              title={`清除 ${activeMeta.name} API Key`}
                             >
-                              {st?.testing ? '测中' : '测试'}
+                              <Trash2 size={14} />
                             </button>
-                          </div>
-                          {st?.text && (
-                            <div
-                              style={{
-                                marginTop: 4,
-                                fontSize: 11,
-                                color: st.ok ? '#26a69a' : '#ef5350',
-                                wordBreak: 'break-word',
-                              }}
-                            >
-                              {st.text}
-                            </div>
                           )}
+                          <button
+                            className="tv-btn active"
+                            style={{ height: 32, padding: '0 10px' }}
+                            disabled={aiTesting}
+                            onClick={() => handleTestProviderChannel(editingProvider)}
+                          >
+                            {aiTesting ? '测中' : '测试'}
+                          </button>
                         </div>
-                      );
-                    })}
 
-                    <div
-                      className={`tv-tier-slot translator ${
-                        activeModelSlot === 'aiModelTranslator' ? 'focused' : ''
-                      }`}
-                      onClick={() => setActiveModelSlot('aiModelTranslator')}
-                    >
-                      <div className="tv-tier-slot-head">
-                        <span className="tv-tier-slot-badge translator">🌐 翻译模型</span>
-                        <span className="tv-tier-slot-desc">
-                          专职将英文推理结果精准译为中文财经术语（推荐便宜快速的轻量档）
-                        </span>
-                      </div>
-                      <div style={{ display: 'flex', gap: 6, marginTop: 5 }}>
-                        <input
-                          className="tv-input"
-                          style={{ height: 30 }}
-                          value={settings.aiModelTranslator}
-                          onFocus={() => setActiveModelSlot('aiModelTranslator')}
-                          onChange={(e) => onUpdate({ aiModelTranslator: e.target.value })}
-                        />
-                        <button
-                          className="tv-btn active"
-                          style={{ height: 30, padding: '0 10px', fontSize: 11.5 }}
-                          disabled={
-                            Boolean(slotTestStatus.aiModelTranslator?.testing) ||
-                            !settings.aiModelTranslator.trim()
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleTestModelSlot('aiModelTranslator', settings.aiModelTranslator);
-                          }}
-                        >
-                          {slotTestStatus.aiModelTranslator?.testing ? '测中' : '测试'}
-                        </button>
-                      </div>
-                      {slotTestStatus.aiModelTranslator?.text && (
-                        <div
-                          style={{
-                            marginTop: 4,
-                            fontSize: 11,
-                            color: slotTestStatus.aiModelTranslator.ok ? '#26a69a' : '#ef5350',
-                            wordBreak: 'break-word',
-                          }}
-                        >
-                          {slotTestStatus.aiModelTranslator.text}
+                        <div style={{ display: 'flex', gap: 6, marginTop: 8, alignItems: 'center' }}>
+                          <input
+                            className="tv-input"
+                            value={activeChannel.baseUrl}
+                            onChange={(e) =>
+                              updateProviderChannel(editingProvider, { baseUrl: e.target.value })
+                            }
+                            placeholder={activeMeta.defaultBaseUrl}
+                          />
+                          <button
+                            className="tv-btn active"
+                            style={{ height: 32, padding: '0 10px', flexShrink: 0 }}
+                            disabled={fetchingModelsProvider === editingProvider}
+                            onClick={() => handleFetchModelsForProvider(editingProvider)}
+                            title={`从 ${activeMeta.name} 拉取可用模型列表`}
+                          >
+                            {fetchingModelsProvider === editingProvider ? '拉取中...' : '拉取模型'}
+                          </button>
                         </div>
-                      )}
-                    </div>
-                  </div>
 
-                  <div className="tv-preset-row" style={{ marginTop: 8 }}>
-                    <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                      {fetchedModels.length > 0 ? '点选填入当前选中档位：' : '推荐模型（点选填入）：'}
-                    </span>
-                    {(fetchedModels.length > 0
-                      ? fetchedModels
-                      : AI_PROVIDER_PRESETS[settings.aiProvider].models
-                    ).map((m) => (
-                      <button
-                        key={m}
-                        className="tv-preset-chip"
-                        onClick={() =>
-                          onUpdate(
-                            activeModelSlot === 'aiModelStandard'
-                              ? { aiModelStandard: m, aiModel: m }
-                              : { [activeModelSlot]: m }
-                          )
-                        }
-                      >
-                        {m}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                        <div className="tv-setting-row" style={{ marginTop: 8 }}>
+                          <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                            协议模式（sub2api 选「自动」即可）
+                          </span>
+                          <div className="tv-seg-group">
+                            {(
+                              [
+                                { id: 'auto', label: '自动' },
+                                { id: 'openai-chat', label: 'Chat' },
+                                { id: 'openai-responses', label: 'Responses' },
+                                { id: 'anthropic', label: 'Claude' },
+                              ] as Array<{ id: AIProtocol; label: string }>
+                            ).map((p) => (
+                              <button
+                                key={p.id}
+                                className={`tv-seg-btn ${
+                                  activeChannel.protocol === p.id ? 'active' : ''
+                                }`}
+                                onClick={() =>
+                                  updateProviderChannel(editingProvider, { protocol: p.id })
+                                }
+                              >
+                                {p.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {activeMeta.needsProxyHint && (
+                          <div className="tv-setting-desc" style={{ marginTop: 6 }}>
+                            提示：{activeMeta.needsProxyHint}
+                          </div>
+                        )}
+
+                        {activeFetched.length > 0 && (
+                          <div className="tv-setting-desc" style={{ marginTop: 4, color: '#26a69a' }}>
+                            已缓存 {activeFetched.length} 个 {activeMeta.shortName} 可用模型，可在下方对应模块直接点选填入
+                          </div>
+                        )}
+
+                        {aiTestMsg && (
+                          <div
+                            className={`tv-probe-box ${aiTestMsg.ok ? '' : 'error'}`}
+                            style={{ color: aiTestMsg.ok ? '#26a69a' : undefined }}
+                          >
+                            {aiTestMsg.ok ? '✓ ' : '✕ '}
+                            {aiTestMsg.text}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Step 2: 5 Independent AI Module Assignments */}
+                      <div className="tv-setting-block">
+                        <div className="tv-setting-label">
+                          第二步 · 各 AI 模块独立混搭配置（L1 / L2 / L3 / L4 / 翻译）
+                        </div>
+                        <div className="tv-setting-desc">
+                          每个模块可自由指定不同服务商与模型（例如：L1 用 DeepSeek、L2 用 OpenAI、L3 用 Gemini、翻译用 DeepSeek）
+                        </div>
+
+                        <div className="tv-tier-config-grid">
+                          {MODULE_META_LIST.map((mod) => {
+                            const ep = resolveAIModuleEndpoint(settings, mod.id);
+                            const isFocused = activeModuleSlot === mod.id;
+                            const st = slotTestStatus[mod.id];
+                            const keyField = AI_PROVIDER_SECRET_MAP[ep.provider];
+                            const hasKey =
+                              isProviderKeyConfigured(
+                                ep.provider,
+                                secretStatus,
+                                settings.aiProvider
+                              ) || Boolean(drafts[keyField]?.trim());
+                            const modModels =
+                              fetchedModelsByProvider[ep.provider] &&
+                              fetchedModelsByProvider[ep.provider]!.length > 0
+                                ? fetchedModelsByProvider[ep.provider]!
+                                : AI_PROVIDER_PRESETS[ep.provider].models;
+
+                            return (
+                              <div
+                                key={mod.id}
+                                className={`tv-tier-slot ${mod.isTranslator ? 'translator' : ''} ${
+                                  isFocused ? 'focused' : ''
+                                }`}
+                                onClick={() => setActiveModuleSlot(mod.id)}
+                              >
+                                <div className="tv-tier-slot-head" style={{ justifyContent: 'space-between' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                                    <span
+                                      className={`tv-tier-slot-badge ${
+                                        mod.isTranslator ? 'translator' : ''
+                                      }`}
+                                    >
+                                      {mod.badge}
+                                    </span>
+                                    <span className="tv-tier-slot-desc">{mod.desc}</span>
+                                  </div>
+
+                                  <select
+                                    className="tv-slot-provider-select"
+                                    value={ep.provider}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) => {
+                                      const nextPid = e.target.value as AIProviderPreset;
+                                      updateModuleSlot(mod.id, { provider: nextPid });
+                                      setSlotTestStatus((prev) => {
+                                        const next = { ...prev };
+                                        delete next[mod.id];
+                                        return next;
+                                      });
+                                    }}
+                                  >
+                                    {AI_PROVIDER_IDS.map((pid) => {
+                                      const ok = isProviderKeyConfigured(
+                                        pid,
+                                        secretStatus,
+                                        settings.aiProvider
+                                      );
+                                      return (
+                                        <option key={pid} value={pid}>
+                                          {AI_PROVIDER_PRESETS[pid].name}
+                                          {pid === 'custom' ? '' : ok ? ' ✓' : ' (未配Key)'}
+                                        </option>
+                                      );
+                                    })}
+                                  </select>
+                                </div>
+
+                                <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                                  <input
+                                    className="tv-input"
+                                    style={{ height: 30 }}
+                                    value={ep.model}
+                                    onFocus={() => setActiveModuleSlot(mod.id)}
+                                    onChange={(e) =>
+                                      updateModuleSlot(mod.id, { model: e.target.value })
+                                    }
+                                    placeholder={`输入 ${ep.providerShortName} 模型名...`}
+                                  />
+                                  <button
+                                    className="tv-btn active"
+                                    style={{ height: 30, padding: '0 10px', fontSize: 11.5 }}
+                                    disabled={Boolean(st?.testing) || !ep.model.trim()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleTestModuleSlot(mod.id);
+                                    }}
+                                  >
+                                    {st?.testing ? '测中' : '测试'}
+                                  </button>
+                                </div>
+
+                                {!hasKey && (
+                                  <div className="tv-slot-warn-row">
+                                    <span>⚠ {ep.providerName} 尚未保存 API Key</span>
+                                    <button
+                                      className="tv-slot-link-btn"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setEditingProvider(ep.provider);
+                                        setAiTestMsg(null);
+                                      }}
+                                    >
+                                      去上方配置
+                                    </button>
+                                  </div>
+                                )}
+
+                                {st?.text && (
+                                  <div
+                                    style={{
+                                      marginTop: 4,
+                                      fontSize: 11,
+                                      color: st.ok ? '#26a69a' : '#ef5350',
+                                      wordBreak: 'break-word',
+                                    }}
+                                  >
+                                    {st.text}
+                                  </div>
+                                )}
+
+                                {isFocused && (
+                                  <div className="tv-preset-row" style={{ marginTop: 6 }}>
+                                    <span style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                                      {ep.providerShortName} 快捷模型：
+                                    </span>
+                                    {modModels.slice(0, 10).map((m) => (
+                                      <button
+                                        key={m}
+                                        className={`tv-preset-chip ${ep.model === m ? 'active' : ''}`}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          updateModuleSlot(mod.id, { model: m });
+                                        }}
+                                      >
+                                        {m}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
 
                 <div className="tv-setting-row">
                   <div>
@@ -1071,7 +1309,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div>
                     <div className="tv-setting-label">启用独立翻译 AI 转为中文</div>
                     <div className="tv-setting-desc">
-                      英文推理完成后自动交给「翻译模型」输出专业中文，同时保留英文原版可折叠核对
+                      英文推理完成后自动交给「翻译模型」独立服务商输出专业中文，同时保留英文原版可折叠核对
                     </div>
                   </div>
                   <button
@@ -1084,49 +1322,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
 
-                <div className="tv-setting-block">
-                  <div className="tv-setting-label">API Base URL（支持 OpenAI / sub2api / Claude / Gemini）</div>
-                  <input
-                    className="tv-input"
-                    style={{ marginTop: 4 }}
-                    value={settings.aiBaseUrl}
-                    onChange={(e) => onUpdate({ aiBaseUrl: e.target.value })}
-                    placeholder="https://your-sub2api.example.com/v1 或 https://api.openai.com/v1"
-                  />
-                </div>
-
-                <div className="tv-setting-row">
-                  <div>
-                    <div className="tv-setting-label">接口兼容协议（sub2api 选「自动」即可）</div>
-                    <div className="tv-setting-desc">
-                      自动模式支持 Chat Completions、OpenAI Responses (含 SSE 流) 及 Claude Messages 自动回退
-                    </div>
-                  </div>
-                  <div className="tv-seg-group">
-                    {(
-                      [
-                        { id: 'auto', label: '自动' },
-                        { id: 'openai-chat', label: 'Chat' },
-                        { id: 'openai-responses', label: 'Responses' },
-                        { id: 'anthropic', label: 'Claude' },
-                      ] as Array<{ id: AIProtocol; label: string }>
-                    ).map((p) => (
-                      <button
-                        key={p.id}
-                        className={`tv-seg-btn ${settings.aiProtocol === p.id ? 'active' : ''}`}
-                        onClick={() => onUpdate({ aiProtocol: p.id })}
-                      >
-                        {p.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
                 <div className="tv-setting-row">
                   <div>
                     <div className="tv-setting-label">新抓取目标新闻自动 L1 极速评分</div>
                     <div className="tv-setting-desc">
-                      后台监控发现突发新闻时自动用 L1 极速模型英文评估并翻译摘要
+                      后台监控发现突发新闻时自动用 L1 极速模块英文评估并交由翻译模块输出摘要
                     </div>
                   </div>
                   <button

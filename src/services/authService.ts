@@ -12,11 +12,25 @@ export interface SecretFieldStatus {
   masked: string;
 }
 
-export type SecretFieldName = 'finnhubKey' | 'aiApiKey' | 'jevApiKey' | 'proxyUrl';
+export type SecretFieldName =
+  | 'finnhubKey'
+  | 'aiApiKey'
+  | 'aiKeyOpenai'
+  | 'aiKeySub2api'
+  | 'aiKeyGemini'
+  | 'aiKeyDeepseek'
+  | 'aiKeyCustom'
+  | 'jevApiKey'
+  | 'proxyUrl';
 
 export interface UserVaultSecretStatus {
   finnhubKey: SecretFieldStatus;
   aiApiKey: SecretFieldStatus;
+  aiKeyOpenai: SecretFieldStatus;
+  aiKeySub2api: SecretFieldStatus;
+  aiKeyGemini: SecretFieldStatus;
+  aiKeyDeepseek: SecretFieldStatus;
+  aiKeyCustom: SecretFieldStatus;
   jevApiKey: SecretFieldStatus;
   proxyUrl: SecretFieldStatus;
 }
@@ -40,6 +54,11 @@ export interface AuthStatus {
 export const EMPTY_SECRET_STATUS: UserVaultSecretStatus = {
   finnhubKey: { configured: false, masked: '' },
   aiApiKey: { configured: false, masked: '' },
+  aiKeyOpenai: { configured: false, masked: '' },
+  aiKeySub2api: { configured: false, masked: '' },
+  aiKeyGemini: { configured: false, masked: '' },
+  aiKeyDeepseek: { configured: false, masked: '' },
+  aiKeyCustom: { configured: false, masked: '' },
   jevApiKey: { configured: false, masked: '' },
   proxyUrl: { configured: false, masked: '' },
 };

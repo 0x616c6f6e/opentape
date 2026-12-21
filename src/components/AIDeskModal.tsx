@@ -8,11 +8,11 @@ import {
   Timeframe,
 } from '../types/market';
 import {
-  AI_PROVIDER_PRESETS,
   AI_TIERS,
   AITier,
   AppSettings,
-  getModelForTier,
+  isAIModuleConfigured,
+  resolveAIModuleEndpoint,
 } from '../types/settings';
 import { NewsArticle } from '../services/newsMonitorService';
 import { UserVaultSecretStatus } from '../services/authService';
@@ -68,21 +68,17 @@ export const AIDeskModal: React.FC<AIDeskModalProps> = ({
   const bodyRef = useRef<HTMLDivElement>(null);
 
   const info = useMemo(() => getSymbolInfo(symbol, market), [symbol, market]);
-  const preset = AI_PROVIDER_PRESETS[settings.aiProvider];
-  const activeTierModel = getModelForTier(settings, selectedTier);
-  const translatorModel =
-    settings.aiModelTranslator || settings.aiModelFast || settings.aiModelStandard;
+  const activeTierEp = resolveAIModuleEndpoint(settings, selectedTier);
+  const translatorEp = resolveAIModuleEndpoint(settings, 'translator');
+  const activeTierLabel = `${activeTierEp.providerShortName} · ${activeTierEp.model}`;
+  const translatorLabel = `${translatorEp.providerShortName} · ${translatorEp.model}`;
 
   const relatedNews = useMemo(
     () => newsArticles.filter((n) => n.symbol === symbol).slice(0, 8),
     [newsArticles, symbol]
   );
 
-  const hasConfig = Boolean(
-    settings.aiBaseUrl.trim() &&
-      activeTierModel &&
-      (secretStatus.aiApiKey.configured || settings.aiProvider === 'custom')
-  );
+  const hasConfig = isAIModuleConfigured(settings, secretStatus, selectedTier);
 
   useEffect(() => {
     if (!open) return;
@@ -116,17 +112,20 @@ export const AIDeskModal: React.FC<AIDeskModalProps> = ({
 
   const formatResultMeta = (res: {
     tier: AITier;
+    reasoningProvider: string;
     reasoningModel: string;
     reasoningMs: number;
+    translatorProvider?: string;
     translatorModel?: string;
     translatorMs?: number;
   }) => {
     const rSec = (res.reasoningMs / 1000).toFixed(1);
     if (res.translatorModel && res.translatorMs !== undefined) {
       const tSec = (res.translatorMs / 1000).toFixed(1);
-      return `${res.tier} 英文推理 ${res.reasoningModel} (${rSec}s) → 翻译 ${res.translatorModel} (${tSec}s)`;
+      const tProv = res.translatorProvider ? `${res.translatorProvider}·` : '';
+      return `${res.tier} 英文推理 ${res.reasoningProvider}·${res.reasoningModel} (${rSec}s) → 翻译 ${tProv}${res.translatorModel} (${tSec}s)`;
     }
-    return `${res.tier} 模型 ${res.reasoningModel} (${rSec}s)`;
+    return `${res.tier} 模型 ${res.reasoningProvider}·${res.reasoningModel} (${rSec}s)`;
   };
 
   const runInitialBrief = async (tierOverride?: AITier) => {
@@ -271,10 +270,10 @@ export const AIDeskModal: React.FC<AIDeskModalProps> = ({
               className="tv-btn"
               style={{ fontSize: 12 }}
               onClick={onOpenAISettings}
-              title="配置 4 级模型与翻译模型"
+              title="配置各 AI 模块独立服务商与模型"
             >
               <Settings size={13} />
-              <span>{preset.name} 分级配置</span>
+              <span>多模型路由配置</span>
             </button>
             <button className="tv-btn tv-btn-icon" onClick={onClose} title="关闭 (Esc)">
               <X size={16} />
@@ -286,17 +285,23 @@ export const AIDeskModal: React.FC<AIDeskModalProps> = ({
         <div className="tv-ai-tierbar">
           <div className="tv-ai-tier-pills">
             {AI_TIERS.map((t) => {
-              const m = getModelForTier(settings, t.id);
+              const ep = resolveAIModuleEndpoint(settings, t.id);
+              const ready = isAIModuleConfigured(settings, secretStatus, t.id);
               const isSelected = selectedTier === t.id;
               return (
                 <button
                   key={t.id}
                   className={`tv-ai-tier-pill ${isSelected ? 'active' : ''}`}
                   onClick={() => setSelectedTier(t.id)}
-                  title={`${t.name}：${t.desc}（当前模型：${m}）`}
+                  title={`${t.name}：${t.desc}（${ep.providerName} / ${ep.model}）`}
                 >
-                  <span className="tv-ai-tier-code">{t.shortLabel}</span>
-                  <span className="tv-ai-tier-model">{m}</span>
+                  <span className="tv-ai-tier-code">
+                    {t.shortLabel}
+                    {!ready && <span style={{ color: '#ef5350', marginLeft: 4 }}>!</span>}
+                  </span>
+                  <span className="tv-ai-tier-model">
+                    {ep.providerShortName} · {ep.model}
+                  </span>
                 </button>
               );
             })}
@@ -322,9 +327,9 @@ export const AIDeskModal: React.FC<AIDeskModalProps> = ({
             <Languages size={12} style={{ color: 'var(--accent)' }} />
             {settings.aiReasoningInEnglish
               ? settings.aiTranslateToZh
-                ? `英文推理 (${activeTierModel}) → 中文翻译 (${translatorModel})`
-                : `英文推理 (${activeTierModel}) · 原文输出`
-              : `中文直出 (${activeTierModel})`}
+                ? `英文推理 (${activeTierLabel}) → 中文翻译 (${translatorLabel})`
+                : `英文推理 (${activeTierLabel}) · 原文输出`
+              : `中文直出 (${activeTierLabel})`}
           </span>
         </div>
 
@@ -334,13 +339,13 @@ export const AIDeskModal: React.FC<AIDeskModalProps> = ({
             <div className="tv-ai-empty">
               <Sparkles size={26} style={{ color: 'var(--accent)' }} />
               <div style={{ fontWeight: 700, fontSize: 14, color: 'var(--text-bright)' }}>
-                尚未配置 AI 模型 API Key
+                {selectedTier} 当前选定的服务商（{activeTierEp.providerName}）尚未配置 API Key
               </div>
-              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', maxWidth: 440, lineHeight: 1.55 }}>
-                已为你内置 **L1 极速 / L2 标准 / L3 深度 / L4 旗舰** 4 级模型分层 + **英文推理 → 独立翻译模型**流水线。保存你的 API Key 后即可一键启用。
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', maxWidth: 460, lineHeight: 1.55 }}>
+                各个 AI 模块已支持独立混搭（如 L1 用 DeepSeek、L2 用 OpenAI、L3 用 Gemini、翻译用 DeepSeek）。请在设置中为 <b>{activeTierEp.providerName}</b> 保存 Key，或把 {selectedTier} 切换到已配好 Key 的服务商。
               </div>
               <button className="tv-btn tv-btn-primary" onClick={onOpenAISettings}>
-                前往「设置 → AI 分析引擎」配置 Key
+                前往「设置 → AI 分析引擎」配置
               </button>
             </div>
           )}
@@ -349,10 +354,10 @@ export const AIDeskModal: React.FC<AIDeskModalProps> = ({
             <div className="tv-ai-empty">
               <Sparkles size={26} style={{ color: 'var(--accent)' }} />
               <div style={{ fontWeight: 700, fontSize: 14, color: 'var(--text-bright)' }}>
-                已选定 {AI_TIERS.find((t) => t.id === selectedTier)?.name}（{activeTierModel}）
+                已选定 {AI_TIERS.find((t) => t.id === selectedTier)?.name}（{activeTierLabel}）
               </div>
-              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', maxWidth: 460, lineHeight: 1.55 }}>
-                系统将先把 {info.displayCode} 的真实 K 线、技术指标与目标新闻以英文送入 <b>{activeTierModel}</b> 推理，再由翻译模型 <b>{translatorModel}</b> 转为专业中文财经简报。
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', maxWidth: 480, lineHeight: 1.55 }}>
+                系统将先把 {info.displayCode} 的真实 K 线、技术指标与目标新闻以英文送入 <b>{activeTierLabel}</b> 推理，再由独立翻译模块 <b>{translatorLabel}</b> 转为专业中文财经简报。
               </div>
               <button className="tv-btn tv-btn-primary" onClick={() => runInitialBrief(selectedTier)}>
                 <Sparkles size={14} />
@@ -393,7 +398,7 @@ export const AIDeskModal: React.FC<AIDeskModalProps> = ({
           {loading && (
             <div className="tv-ai-loading">
               <span className="tv-spinner" />
-              <span>{stageText || `正在由 ${activeTierModel} 分析中...`}</span>
+              <span>{stageText || `正在由 ${activeTierLabel} 分析中...`}</span>
             </div>
           )}
 
@@ -411,7 +416,7 @@ export const AIDeskModal: React.FC<AIDeskModalProps> = ({
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && handleAskFollowUp()}
-            placeholder={`使用当前 ${selectedTier} (${activeTierModel}) 继续追问（支持中文提问，后台自动英文推理并翻译）...`}
+            placeholder={`使用当前 ${selectedTier} (${activeTierLabel}) 继续追问（支持中文提问，后台自动英文推理并翻译）...`}
             disabled={loading}
           />
           <button

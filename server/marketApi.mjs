@@ -14,7 +14,10 @@ import {
   verifyAndClearOAuthState,
 } from './auth.mjs';
 import {
+  getProviderApiKeyFromVault,
+  getProviderChannelFromVault,
   getUserProxyConfig,
+  isAllowedSecretField,
   loadUserVault,
   toPublicVault,
   updateUserVault,
@@ -924,7 +927,7 @@ export async function handleApiRequest(req, res) {
 
     if (parsed.pathname === '/api/user/secret' && req.method === 'DELETE') {
       const field = parsed.searchParams.get('field') || '';
-      if (!['finnhubKey', 'aiApiKey', 'jevApiKey', 'proxyUrl'].includes(field)) {
+      if (!isAllowedSecretField(field)) {
         sendJson(400, { error: 'Invalid secret field' });
         return true;
       }
@@ -1339,12 +1342,14 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
   };
 }
 
-    // Fetch live available models from configured OpenAI / sub2api / Claude gateway
+    // Fetch live available models from configured OpenAI / sub2api / Claude / Gemini / DeepSeek gateway
     if (parsed.pathname === '/api/ai/models' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
-      const baseUrl = normalizeApiBase(body.baseUrl || vault.preferences.aiBaseUrl || '');
-      const apiKey = String(body.apiKey || vault.secrets.aiApiKey || '').trim();
+      const provider = String(body.provider || vault.preferences.aiProvider || 'openai').trim();
+      const channel = getProviderChannelFromVault(vault, provider);
+      const baseUrl = normalizeApiBase(body.baseUrl || channel.baseUrl || vault.preferences.aiBaseUrl || '');
+      const apiKey = String(body.apiKey || getProviderApiKeyFromVault(vault, provider) || '').trim();
       if (!baseUrl) {
         sendJson(400, { error: '请先填写 API Base URL' });
         return true;
@@ -1380,21 +1385,23 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
       return true;
     }
 
-    // Multi-protocol AI completion proxy (OpenAI Chat / OpenAI Responses / Anthropic Claude / sub2api auto)
+    // Multi-protocol AI completion proxy (supports per-provider keys & OpenAI Chat / Responses / Claude / sub2api auto)
     if (parsed.pathname === '/api/ai/chat' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
-      const baseUrl = normalizeApiBase(body.baseUrl || vault.preferences.aiBaseUrl || '');
-      const apiKey = String(body.apiKey || vault.secrets.aiApiKey || '').trim();
+      const provider = String(body.provider || vault.preferences.aiProvider || 'openai').trim();
+      const channel = getProviderChannelFromVault(vault, provider);
+      const baseUrl = normalizeApiBase(body.baseUrl || channel.baseUrl || vault.preferences.aiBaseUrl || '');
+      const apiKey = String(body.apiKey || getProviderApiKeyFromVault(vault, provider) || '').trim();
       const model = String(
         body.model || vault.preferences.aiModelStandard || vault.preferences.aiModel || ''
       ).trim();
-      const protocol = String(body.protocol || vault.preferences.aiProtocol || 'auto').trim();
+      const protocol = String(body.protocol || channel.protocol || vault.preferences.aiProtocol || 'auto').trim();
       const messages = Array.isArray(body.messages) ? body.messages : [];
       const temperature = typeof body.temperature === 'number' ? body.temperature : 0.3;
 
       if (!baseUrl || !model || messages.length === 0) {
-        sendJson(400, { error: '请先在「设置 → AI 分析引擎」中保存你的 API 地址、模型与 Key' });
+        sendJson(400, { error: '请先在「设置 → AI 分析引擎」中保存对应服务商的 API 地址、模型与 Key' });
         return true;
       }
 

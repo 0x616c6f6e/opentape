@@ -80,6 +80,54 @@ export function maskProxyUrl(url) {
   }
 }
 
+const SECRET_FIELDS = [
+  'finnhubKey',
+  'aiApiKey',
+  'aiKeyOpenai',
+  'aiKeySub2api',
+  'aiKeyGemini',
+  'aiKeyDeepseek',
+  'aiKeyCustom',
+  'jevApiKey',
+  'proxyUrl',
+];
+
+export const AI_PROVIDER_SECRET_FIELD = {
+  openai: 'aiKeyOpenai',
+  sub2api: 'aiKeySub2api',
+  gemini: 'aiKeyGemini',
+  deepseek: 'aiKeyDeepseek',
+  custom: 'aiKeyCustom',
+};
+
+const DEFAULT_AI_PROVIDER_URLS = {
+  openai: 'https://api.openai.com/v1',
+  sub2api: 'https://your-sub2api.example.com/v1',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  deepseek: 'https://api.deepseek.com/v1',
+  custom: 'http://127.0.0.1:11434/v1',
+};
+
+function defaultAIProviders() {
+  return {
+    openai: { baseUrl: DEFAULT_AI_PROVIDER_URLS.openai, protocol: 'auto' },
+    sub2api: { baseUrl: DEFAULT_AI_PROVIDER_URLS.sub2api, protocol: 'auto' },
+    gemini: { baseUrl: DEFAULT_AI_PROVIDER_URLS.gemini, protocol: 'auto' },
+    deepseek: { baseUrl: DEFAULT_AI_PROVIDER_URLS.deepseek, protocol: 'auto' },
+    custom: { baseUrl: DEFAULT_AI_PROVIDER_URLS.custom, protocol: 'auto' },
+  };
+}
+
+function defaultAIModules(provider = 'openai') {
+  return {
+    L1: { provider, model: 'gpt-5.6-luna' },
+    L2: { provider, model: 'gpt-6.1-terra' },
+    L3: { provider, model: 'gpt-6.2-sol' },
+    L4: { provider, model: 'gpt-6-astra' },
+    translator: { provider, model: 'gpt-5.6-luna' },
+  };
+}
+
 function defaultVaultRecord(user) {
   return {
     userId: user.sub,
@@ -88,6 +136,11 @@ function defaultVaultRecord(user) {
     secrets: {
       finnhubKey: '',
       aiApiKey: '',
+      aiKeyOpenai: '',
+      aiKeySub2api: '',
+      aiKeyGemini: '',
+      aiKeyDeepseek: '',
+      aiKeyCustom: '',
       jevApiKey: '',
       proxyUrl: '',
     },
@@ -109,6 +162,8 @@ function defaultVaultRecord(user) {
       aiModelDeep: 'gpt-6.2-sol',
       aiModelFlagship: 'gpt-6-astra',
       aiModelTranslator: 'gpt-5.6-luna',
+      aiProviders: defaultAIProviders(),
+      aiModules: defaultAIModules('openai'),
       aiReasoningInEnglish: true,
       aiTranslateToZh: true,
       aiDefaultDeskTier: 'L2',
@@ -123,6 +178,44 @@ function defaultVaultRecord(user) {
   };
 }
 
+export function isAllowedSecretField(field) {
+  return SECRET_FIELDS.includes(field);
+}
+
+export function getProviderApiKeyFromVault(vault, provider) {
+  const s = vault?.secrets || {};
+  const secretKey = AI_PROVIDER_SECRET_FIELD[provider];
+  if (secretKey && s[secretKey]) {
+    return String(s[secretKey]).trim();
+  }
+  const legacyProvider = vault?.preferences?.aiProvider || 'openai';
+  if ((!provider || provider === legacyProvider) && s.aiApiKey) {
+    return String(s.aiApiKey).trim();
+  }
+  return '';
+}
+
+export function getProviderChannelFromVault(vault, provider) {
+  const p = provider || vault?.preferences?.aiProvider || 'openai';
+  const stored = vault?.preferences?.aiProviders?.[p];
+  if (stored && typeof stored === 'object') {
+    return {
+      baseUrl: String(stored.baseUrl || DEFAULT_AI_PROVIDER_URLS[p] || '').trim(),
+      protocol: String(stored.protocol || 'auto').trim(),
+    };
+  }
+  if (p === vault?.preferences?.aiProvider && vault?.preferences?.aiBaseUrl) {
+    return {
+      baseUrl: String(vault.preferences.aiBaseUrl).trim(),
+      protocol: String(vault.preferences.aiProtocol || 'auto').trim(),
+    };
+  }
+  return {
+    baseUrl: DEFAULT_AI_PROVIDER_URLS[p] || '',
+    protocol: 'auto',
+  };
+}
+
 export function loadUserVault(user) {
   const fallback = defaultVaultRecord(user);
   try {
@@ -132,11 +225,92 @@ export function loadUserVault(user) {
     }
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     const decrypted = decryptJson(raw);
+    const mergedSecrets = { ...fallback.secrets, ...(decrypted.secrets || {}) };
+    const rawPrefs = decrypted.preferences || {};
+    const legacyProvider =
+      rawPrefs.aiProvider && AI_PROVIDER_SECRET_FIELD[rawPrefs.aiProvider]
+        ? rawPrefs.aiProvider
+        : 'openai';
+
+    // Seamless migration: copy legacy single aiApiKey into its provider-specific slot if empty
+    const legacySecretField = AI_PROVIDER_SECRET_FIELD[legacyProvider];
+    if (mergedSecrets.aiApiKey && legacySecretField && !mergedSecrets[legacySecretField]) {
+      mergedSecrets[legacySecretField] = mergedSecrets.aiApiKey;
+    }
+
+    // Seamless migration: populate aiProviders with defaults + legacy aiBaseUrl/aiProtocol
+    const mergedProviders = defaultAIProviders();
+    if (rawPrefs.aiBaseUrl && mergedProviders[legacyProvider]) {
+      mergedProviders[legacyProvider] = {
+        baseUrl: String(rawPrefs.aiBaseUrl).trim(),
+        protocol: String(rawPrefs.aiProtocol || 'auto').trim(),
+      };
+    }
+    if (rawPrefs.aiProviders && typeof rawPrefs.aiProviders === 'object') {
+      for (const pid of Object.keys(mergedProviders)) {
+        const saved = rawPrefs.aiProviders[pid];
+        if (saved && typeof saved === 'object') {
+          mergedProviders[pid] = {
+            baseUrl: String(saved.baseUrl || mergedProviders[pid].baseUrl).trim(),
+            protocol: String(saved.protocol || mergedProviders[pid].protocol || 'auto').trim(),
+          };
+        }
+      }
+    }
+
+    // Seamless migration: populate aiModules from legacy single-provider tier models if not yet set
+    const mergedModules = {
+      L1: {
+        provider: legacyProvider,
+        model: String(rawPrefs.aiModelFast || fallback.preferences.aiModelFast),
+      },
+      L2: {
+        provider: legacyProvider,
+        model: String(
+          rawPrefs.aiModelStandard || rawPrefs.aiModel || fallback.preferences.aiModelStandard
+        ),
+      },
+      L3: {
+        provider: legacyProvider,
+        model: String(rawPrefs.aiModelDeep || fallback.preferences.aiModelDeep),
+      },
+      L4: {
+        provider: legacyProvider,
+        model: String(rawPrefs.aiModelFlagship || fallback.preferences.aiModelFlagship),
+      },
+      translator: {
+        provider: legacyProvider,
+        model: String(
+          rawPrefs.aiModelTranslator || rawPrefs.aiModelFast || fallback.preferences.aiModelTranslator
+        ),
+      },
+    };
+    if (rawPrefs.aiModules && typeof rawPrefs.aiModules === 'object') {
+      for (const slot of ['L1', 'L2', 'L3', 'L4', 'translator']) {
+        const savedSlot = rawPrefs.aiModules[slot];
+        if (savedSlot && typeof savedSlot === 'object') {
+          const slotProvider =
+            savedSlot.provider && AI_PROVIDER_SECRET_FIELD[savedSlot.provider]
+              ? savedSlot.provider
+              : mergedModules[slot].provider;
+          mergedModules[slot] = {
+            provider: slotProvider,
+            model: String(savedSlot.model || mergedModules[slot].model).trim(),
+          };
+        }
+      }
+    }
+
     return {
       ...fallback,
       ...decrypted,
-      secrets: { ...fallback.secrets, ...(decrypted.secrets || {}) },
-      preferences: { ...fallback.preferences, ...(decrypted.preferences || {}) },
+      secrets: mergedSecrets,
+      preferences: {
+        ...fallback.preferences,
+        ...rawPrefs,
+        aiProviders: mergedProviders,
+        aiModules: mergedModules,
+      },
     };
   } catch {
     return fallback;
@@ -199,9 +373,17 @@ export function updateUserVault(user, patch) {
   };
 
   if (patch.secrets && typeof patch.secrets === 'object') {
-    for (const key of ['finnhubKey', 'aiApiKey', 'jevApiKey', 'proxyUrl']) {
+    for (const key of SECRET_FIELDS) {
       if (typeof patch.secrets[key] === 'string') {
-        next.secrets[key] = patch.secrets[key].trim();
+        const cleanVal = patch.secrets[key].trim();
+        next.secrets[key] = cleanVal;
+        // If clearing a provider key that matches legacy aiProvider, also clear legacy aiApiKey so fallback doesn't resurrect it
+        if (!cleanVal && key !== 'aiApiKey') {
+          const legacyProvider = next.preferences?.aiProvider || 'openai';
+          if (AI_PROVIDER_SECRET_FIELD[legacyProvider] === key) {
+            next.secrets.aiApiKey = '';
+          }
+        }
       }
     }
   }
@@ -215,24 +397,24 @@ export function updateUserVault(user, patch) {
  */
 export function toPublicVault(vault) {
   const s = vault.secrets || {};
+  const mk = (val) => ({
+    configured: Boolean(val),
+    masked: maskSecret(val),
+  });
   return {
     email: vault.email,
     updatedAt: vault.updatedAt,
     preferences: vault.preferences,
     newsConfig: vault.newsConfig,
     secretStatus: {
-      finnhubKey: {
-        configured: Boolean(s.finnhubKey),
-        masked: maskSecret(s.finnhubKey),
-      },
-      aiApiKey: {
-        configured: Boolean(s.aiApiKey),
-        masked: maskSecret(s.aiApiKey),
-      },
-      jevApiKey: {
-        configured: Boolean(s.jevApiKey),
-        masked: maskSecret(s.jevApiKey),
-      },
+      finnhubKey: mk(s.finnhubKey),
+      aiApiKey: mk(s.aiApiKey),
+      aiKeyOpenai: mk(s.aiKeyOpenai),
+      aiKeySub2api: mk(s.aiKeySub2api),
+      aiKeyGemini: mk(s.aiKeyGemini),
+      aiKeyDeepseek: mk(s.aiKeyDeepseek),
+      aiKeyCustom: mk(s.aiKeyCustom),
+      jevApiKey: mk(s.jevApiKey),
       proxyUrl: {
         configured: Boolean(s.proxyUrl),
         masked: maskProxyUrl(s.proxyUrl),

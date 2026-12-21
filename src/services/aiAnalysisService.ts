@@ -7,7 +7,12 @@ import {
   TickerData,
   Timeframe,
 } from '../types/market';
-import { AITier, AppSettings, getModelForTier } from '../types/settings';
+import {
+  AIProviderPreset,
+  AITier,
+  AppSettings,
+  resolveAIModuleEndpoint,
+} from '../types/settings';
 import { calculateBollingerBands, calculateEMA, calculateSMA } from './indicators';
 import { NewsArticle } from './newsMonitorService';
 
@@ -25,7 +30,9 @@ export interface AINewsInsight {
   reason: string;
   enReason?: string;
   tier: AITier;
+  provider?: string;
   model: string;
+  translatorProvider?: string;
   translatorModel?: string;
 }
 
@@ -41,15 +48,23 @@ export interface TieredAnalysisResult {
   englishContent?: string; // Original English reasoning when translated
   reasoning?: string;
   tier: AITier;
+  reasoningProvider: string;
   reasoningModel: string;
   reasoningMs: number;
+  translatorProvider?: string;
   translatorModel?: string;
   translatorMs?: number;
 }
 
 export async function callAIChat(
   messages: AIChatMessage[],
-  config: { aiBaseUrl: string; aiApiKey?: string; aiModel: string; aiProtocol?: string },
+  config: {
+    aiProvider?: AIProviderPreset;
+    aiBaseUrl: string;
+    aiApiKey?: string;
+    aiModel: string;
+    aiProtocol?: string;
+  },
   temperature = 0.25
 ): Promise<AIChatResponse> {
   const res = await fetch('/api/ai/chat', {
@@ -57,6 +72,7 @@ export async function callAIChat(
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      provider: config.aiProvider,
       baseUrl: config.aiBaseUrl,
       apiKey: config.aiApiKey ?? '',
       model: config.aiModel,
@@ -72,27 +88,34 @@ export async function callAIChat(
   return data as AIChatResponse;
 }
 
-export async function testAIConnection(
-  settings: Pick<AppSettings, 'aiBaseUrl' | 'aiApiKey' | 'aiModel' | 'aiProtocol'>
-): Promise<{ ok: true; ms: number; model: string }> {
+export async function testAIConnection(config: {
+  aiProvider?: AIProviderPreset;
+  aiBaseUrl: string;
+  aiApiKey?: string;
+  aiModel: string;
+  aiProtocol?: string;
+}): Promise<{ ok: true; ms: number; model: string }> {
   const res = await callAIChat(
     [{ role: 'user', content: 'Reply with OK only.' }],
-    settings,
+    config,
     0
   );
   return { ok: true, ms: res.ms, model: res.model };
 }
 
-export async function fetchAvailableAIModels(
-  settings: Pick<AppSettings, 'aiBaseUrl' | 'aiApiKey'>
-): Promise<string[]> {
+export async function fetchAvailableAIModels(config: {
+  aiProvider?: AIProviderPreset;
+  aiBaseUrl: string;
+  aiApiKey?: string;
+}): Promise<string[]> {
   const res = await fetch('/api/ai/models', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      baseUrl: settings.aiBaseUrl,
-      apiKey: settings.aiApiKey,
+      provider: config.aiProvider,
+      baseUrl: config.aiBaseUrl,
+      apiKey: config.aiApiKey,
     }),
   });
   const data = await res.json().catch(() => ({}));
@@ -126,13 +149,8 @@ Rules:
 export async function translateFinancialText(
   englishText: string,
   settings: AppSettings
-): Promise<{ text: string; model: string; ms: number }> {
-  const translatorModel = (
-    settings.aiModelTranslator ||
-    settings.aiModelFast ||
-    settings.aiModelStandard ||
-    settings.aiModel
-  ).trim();
+): Promise<{ text: string; provider: string; model: string; ms: number }> {
+  const translatorEp = resolveAIModuleEndpoint(settings, 'translator');
 
   const resp = await callAIChat(
     [
@@ -140,16 +158,17 @@ export async function translateFinancialText(
       { role: 'user', content: englishText },
     ],
     {
-      aiBaseUrl: settings.aiBaseUrl,
-      aiApiKey: settings.aiApiKey,
-      aiModel: translatorModel,
-      aiProtocol: settings.aiProtocol,
+      aiProvider: translatorEp.provider,
+      aiBaseUrl: translatorEp.baseUrl,
+      aiModel: translatorEp.model,
+      aiProtocol: translatorEp.protocol,
     },
     0.1
   );
 
   return {
     text: resp.content.trim() || englishText,
+    provider: translatorEp.providerShortName,
     model: resp.model,
     ms: resp.ms,
   };
@@ -157,15 +176,15 @@ export async function translateFinancialText(
 
 /**
  * Two-stage News Analysis:
- * Stage 1: English institutional event-driven reasoning using the requested Tier model (L1 batch / L2 single).
- * Stage 2: Dedicated Translator model converts summary & rationale into crisp Chinese (if enabled).
+ * Stage 1: English institutional event-driven reasoning using the requested Tier's independent provider & model (L1 batch / L2 single).
+ * Stage 2: Independent Translator module (can be a completely different provider, e.g., DeepSeek) converts summary & rationale into crisp Chinese.
  */
 export async function analyzeNewsWithAI(
   article: NewsArticle,
   settings: AppSettings,
   tier: AITier = 'L2'
 ): Promise<AINewsInsight> {
-  const reasoningModel = getModelForTier(settings, tier);
+  const tierEp = resolveAIModuleEndpoint(settings, tier);
   const useEnglishPipeline = settings.aiReasoningInEnglish;
 
   if (!useEnglishPipeline) {
@@ -186,10 +205,10 @@ export async function analyzeNewsWithAI(
         },
       ],
       {
-        aiBaseUrl: settings.aiBaseUrl,
-        aiApiKey: settings.aiApiKey,
-        aiModel: reasoningModel,
-        aiProtocol: settings.aiProtocol,
+        aiProvider: tierEp.provider,
+        aiBaseUrl: tierEp.baseUrl,
+        aiModel: tierEp.model,
+        aiProtocol: tierEp.protocol,
       },
       0.15
     );
@@ -202,11 +221,12 @@ export async function analyzeNewsWithAI(
       novelty: String(parsed.novelty ?? '进展更新').trim(),
       reason: String(parsed.reason ?? '').trim(),
       tier,
+      provider: tierEp.providerShortName,
       model: resp.model,
     };
   }
 
-  // Stage 1: Reason strictly in English
+  // Stage 1: Reason strictly in English using this tier's dedicated provider & model
   const enSystem = `You are a Wall Street buy-side event-driven analyst. Evaluate this news item strictly in English and return ONLY one valid JSON object with no extra prose:
 {
   "summary": "Concise 1-sentence factual takeaway (max 25 words)",
@@ -226,7 +246,12 @@ Summary: ${article.summary || 'N/A'}`;
       { role: 'system', content: enSystem },
       { role: 'user', content: enUser },
     ],
-    { aiBaseUrl: settings.aiBaseUrl, aiApiKey: settings.aiApiKey, aiModel: reasoningModel },
+    {
+      aiProvider: tierEp.provider,
+      aiBaseUrl: tierEp.baseUrl,
+      aiModel: tierEp.model,
+      aiProtocol: tierEp.protocol,
+    },
     0.15
   );
 
@@ -248,16 +273,12 @@ Summary: ${article.summary || 'N/A'}`;
   let zhReason = enReason;
   let novelty = noveltyZhMap[enNovelty.toLowerCase()] ?? enNovelty;
   let translatorModel: string | undefined;
+  let translatorProvider: string | undefined;
 
-  // Stage 2: Dedicated translation model (EN -> ZH)
+  // Stage 2: Independent Translator module (EN -> ZH)
   if (settings.aiTranslateToZh) {
     try {
-      const tModel = (
-        settings.aiModelTranslator ||
-        settings.aiModelFast ||
-        settings.aiModelStandard ||
-        settings.aiModel
-      ).trim();
+      const transEp = resolveAIModuleEndpoint(settings, 'translator');
       const transResp = await callAIChat(
         [
           {
@@ -271,10 +292,10 @@ Summary: ${article.summary || 'N/A'}`;
           },
         ],
         {
-          aiBaseUrl: settings.aiBaseUrl,
-          aiApiKey: settings.aiApiKey,
-          aiModel: tModel,
-          aiProtocol: settings.aiProtocol,
+          aiProvider: transEp.provider,
+          aiBaseUrl: transEp.baseUrl,
+          aiModel: transEp.model,
+          aiProtocol: transEp.protocol,
         },
         0.1
       );
@@ -282,6 +303,7 @@ Summary: ${article.summary || 'N/A'}`;
       zhSummary = String(tJson.zhSummary ?? enSummary).trim();
       zhReason = String(tJson.zhReason ?? enReason).trim();
       translatorModel = transResp.model;
+      translatorProvider = transEp.providerShortName;
     } catch {
       // Fallback to English if translator fails transiently
     }
@@ -296,7 +318,9 @@ Summary: ${article.summary || 'N/A'}`;
     reason: zhReason,
     enReason,
     tier,
+    provider: tierEp.providerShortName,
     model: stage1.model,
+    translatorProvider,
     translatorModel,
   };
 }
@@ -422,32 +446,26 @@ export async function runTieredDeskChat(params: {
   tier: AITier;
   settings: AppSettings;
   temperature?: number;
-  onStage?: (stage: 'reasoning' | 'translating', modelName: string) => void;
+  onStage?: (stage: 'reasoning' | 'translating', displayModel: string) => void;
 }): Promise<TieredAnalysisResult> {
   const { messages, tier, settings, temperature = 0.25, onStage } = params;
-  const reasoningModel = getModelForTier(settings, tier);
+  const tierEp = resolveAIModuleEndpoint(settings, tier);
 
-  onStage?.('reasoning', reasoningModel);
+  onStage?.('reasoning', `${tierEp.providerShortName} · ${tierEp.model}`);
   const stage1 = await callAIChat(
     messages,
     {
-      aiBaseUrl: settings.aiBaseUrl,
-      aiApiKey: settings.aiApiKey,
-      aiModel: reasoningModel,
-      aiProtocol: settings.aiProtocol,
+      aiProvider: tierEp.provider,
+      aiBaseUrl: tierEp.baseUrl,
+      aiModel: tierEp.model,
+      aiProtocol: tierEp.protocol,
     },
     temperature
   );
 
   if (settings.aiReasoningInEnglish && settings.aiTranslateToZh) {
-    const translatorModel = (
-      settings.aiModelTranslator ||
-      settings.aiModelFast ||
-      settings.aiModelStandard ||
-      settings.aiModel
-    ).trim();
-
-    onStage?.('translating', translatorModel);
+    const transEp = resolveAIModuleEndpoint(settings, 'translator');
+    onStage?.('translating', `${transEp.providerShortName} · ${transEp.model}`);
     try {
       const translated = await translateFinancialText(stage1.content, settings);
       return {
@@ -455,8 +473,10 @@ export async function runTieredDeskChat(params: {
         englishContent: stage1.content,
         reasoning: stage1.reasoning,
         tier,
+        reasoningProvider: tierEp.providerShortName,
         reasoningModel: stage1.model,
         reasoningMs: stage1.ms,
+        translatorProvider: translated.provider,
         translatorModel: translated.model,
         translatorMs: translated.ms,
       };
@@ -466,6 +486,7 @@ export async function runTieredDeskChat(params: {
         content: stage1.content,
         reasoning: stage1.reasoning,
         tier,
+        reasoningProvider: tierEp.providerShortName,
         reasoningModel: stage1.model,
         reasoningMs: stage1.ms,
       };
@@ -476,6 +497,7 @@ export async function runTieredDeskChat(params: {
     content: stage1.content,
     reasoning: stage1.reasoning,
     tier,
+    reasoningProvider: tierEp.providerShortName,
     reasoningModel: stage1.model,
     reasoningMs: stage1.ms,
   };

@@ -44,7 +44,9 @@ import {
   AppSettings,
   DEFAULT_SETTINGS,
   extractNonSecretPreferences,
+  isAIModuleConfigured,
   loadLocalThemeHint,
+  normalizeLoadedSettings,
   saveLocalThemeHint,
 } from './types/settings';
 import {
@@ -204,14 +206,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     fetchUserVault()
       .then((vault) => {
         if (!active) return;
-        setSettings({
-          ...DEFAULT_SETTINGS,
-          ...(vault.preferences || {}),
-          finnhubKey: '',
-          aiApiKey: '',
-          jevApiKey: '',
-          proxyUrl: '',
-        });
+        setSettings(normalizeLoadedSettings(vault.preferences));
         setSecretStatus(vault.secretStatus);
         if (vault.newsConfig) {
           setNewsConfig({ ...DEFAULT_NEWS_CONFIG, ...vault.newsConfig });
@@ -303,11 +298,9 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     setSettingsOpen(true);
   }, []);
 
-  const aiConfigured = Boolean(
-    settings.aiBaseUrl.trim() &&
-      (settings.aiModelStandard.trim() || settings.aiModel.trim()) &&
-      (secretStatus.aiApiKey.configured || settings.aiProvider === 'custom')
-  );
+  const aiL1Configured = isAIModuleConfigured(settings, secretStatus, 'L1');
+  const aiL2Configured = isAIModuleConfigured(settings, secretStatus, 'L2');
+  const aiConfigured = aiL1Configured || aiL2Configured || isAIModuleConfigured(settings, secretStatus, 'L3') || isAIModuleConfigured(settings, secretStatus, 'L4');
 
   const jevConfigured = Boolean(
     secretStatus.jevApiKey.configured && settings.jevEndpoint.trim()
@@ -386,7 +379,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
 
   const handleAnalyzeNews = useCallback(
     async (article: NewsArticle, tier: AITier = 'L2') => {
-      if (!aiConfigured) {
+      if (!isAIModuleConfigured(settings, secretStatus, tier)) {
         handleOpenSettings('ai');
         return;
       }
@@ -404,22 +397,22 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         });
       }
     },
-    [aiConfigured, handleOpenSettings, settings]
+    [secretStatus, handleOpenSettings, settings]
   );
 
   const handleBatchAnalyzeTop = useCallback(
     async (items: NewsArticle[]) => {
-      if (!aiConfigured) {
+      if (!aiL1Configured) {
         handleOpenSettings('ai');
         return;
       }
-      // Batch news screening uses ultra-fast L1 tier + dedicated translator
+      // Batch news screening uses ultra-fast L1 tier + independent translator
       const pending = items.filter((a) => !aiInsights[a.id] && !analyzingIds[a.id]);
       for (const item of pending) {
         await handleAnalyzeNews(item, 'L1');
       }
     },
-    [aiConfigured, aiInsights, analyzingIds, handleAnalyzeNews, handleOpenSettings]
+    [aiL1Configured, aiInsights, analyzingIds, handleAnalyzeNews, handleOpenSettings]
   );
 
   const runNewsCollection = useCallback(async () => {
@@ -487,7 +480,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
           toastTimerRef.current = window.setTimeout(() => setBreakingToast(null), 8500);
         }
 
-        if (settings.aiAutoAnalyzeNews && aiConfigured) {
+        if (settings.aiAutoAnalyzeNews && aiL1Configured) {
           handleAnalyzeNews(top, 'L1');
         }
       }
@@ -500,7 +493,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     effectiveNewsTargets,
     settings,
     jevConfigured,
-    aiConfigured,
+    aiL1Configured,
     handleAnalyzeNews,
     newsConfig.includeCnMacro,
     newsConfig.keywords,

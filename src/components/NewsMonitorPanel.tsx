@@ -510,9 +510,15 @@ export const NewsMonitorPanel: React.FC<NewsMonitorPanelProps> = ({
                     <div className="tv-news-ai-reason">{aiInsights[item.id].reason}</div>
                   )}
                   <div className="tv-news-ai-trace">
-                    {aiInsights[item.id].model}
+                    {aiInsights[item.id].provider
+                      ? `${aiInsights[item.id].provider}·${aiInsights[item.id].model}`
+                      : aiInsights[item.id].model}
                     {aiInsights[item.id].translatorModel
-                      ? ` → 译 ${aiInsights[item.id].translatorModel}`
+                      ? ` → 译 ${
+                          aiInsights[item.id].translatorProvider
+                            ? `${aiInsights[item.id].translatorProvider}·`
+                            : ''
+                        }${aiInsights[item.id].translatorModel}`
                       : ''}
                   </div>
                 </div>

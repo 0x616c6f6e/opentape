@@ -1,4 +1,4 @@
-import { ThemeMode } from './market';
+import { MarketType, ThemeMode } from './market';
 import { USProvider } from '../services/usStockService';
 
 export type ColorScheme = 'green-up' | 'red-up';
@@ -271,6 +271,9 @@ export interface AppSettings {
   webhookPushOnAINews: boolean;
   webhookPushOnJevSignal: boolean;
   webhookPushOnPriceAlert: boolean;
+  // Persistent Watchlist customization (synced per Google account)
+  watchlistCustomItems: Array<{ symbol: string; market: MarketType }>;
+  watchlistRemovedKeys: string[];
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -309,6 +312,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   webhookPushOnAINews: true,
   webhookPushOnJevSignal: true,
   webhookPushOnPriceAlert: true,
+  watchlistCustomItems: [],
+  watchlistRemovedKeys: [],
 };
 
 export interface ResolvedAIModuleEndpoint {

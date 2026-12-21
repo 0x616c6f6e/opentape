@@ -843,23 +843,51 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     reloadNonce,
   ]);
 
+  const removedWatchlistKeys = useMemo(
+    () => (Array.isArray(settings.watchlistRemovedKeys) ? settings.watchlistRemovedKeys : []),
+    [settings.watchlistRemovedKeys]
+  );
+
+  const mergedCustomSymbols = useMemo(() => {
+    const map = new Map<string, SymbolInfo>();
+    for (const item of settings.watchlistCustomItems ?? []) {
+      const sym = String(item.symbol || '').toUpperCase();
+      if (!sym) continue;
+      map.set(`${item.market}:${sym}`, getSymbolInfo(sym, item.market));
+    }
+    for (const s of customSymbols) {
+      map.set(`${s.market}:${s.symbol}`, s);
+    }
+    return Array.from(map.values());
+  }, [settings.watchlistCustomItems, customSymbols]);
+
   const allUsSymbols = useMemo(() => {
-    const extras = customSymbols.filter(
-      (s) => s.market === 'us' && !DEFAULT_US_SYMBOLS.some((b) => b.symbol === s.symbol)
+    const removedSet = new Set(removedWatchlistKeys);
+    const defaults = DEFAULT_US_SYMBOLS.filter((s) => !removedSet.has(`us:${s.symbol}`));
+    const extras = mergedCustomSymbols.filter(
+      (s) =>
+        s.market === 'us' &&
+        !removedSet.has(`us:${s.symbol}`) &&
+        !DEFAULT_US_SYMBOLS.some((b) => b.symbol === s.symbol)
     );
-    return [...DEFAULT_US_SYMBOLS, ...extras];
-  }, [customSymbols]);
+    return [...defaults, ...extras];
+  }, [mergedCustomSymbols, removedWatchlistKeys]);
 
   const allCryptoSymbols = useMemo(() => {
-    const extras = customSymbols.filter(
-      (s) => s.market === 'crypto' && !DEFAULT_CRYPTO_SYMBOLS.some((b) => b.symbol === s.symbol)
+    const removedSet = new Set(removedWatchlistKeys);
+    const defaults = DEFAULT_CRYPTO_SYMBOLS.filter((s) => !removedSet.has(`crypto:${s.symbol}`));
+    const extras = mergedCustomSymbols.filter(
+      (s) =>
+        s.market === 'crypto' &&
+        !removedSet.has(`crypto:${s.symbol}`) &&
+        !DEFAULT_CRYPTO_SYMBOLS.some((b) => b.symbol === s.symbol)
     );
-    return [...DEFAULT_CRYPTO_SYMBOLS, ...extras];
-  }, [customSymbols]);
+    return [...defaults, ...extras];
+  }, [mergedCustomSymbols, removedWatchlistKeys]);
 
   // Unified Watchlist live quotes: US Stocks
   useEffect(() => {
-    if (!vaultReady) return;
+    if (!vaultReady || allUsSymbols.length === 0) return;
     let cancelled = false;
 
     const pullUSWatchlist = async () => {
@@ -979,7 +1007,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
 
   // Unified Watchlist live quotes: Crypto
   useEffect(() => {
-    if (!vaultReady) return;
+    if (!vaultReady || allCryptoSymbols.length === 0) return;
     let cancelled = false;
     let cleanupWs: (() => void) | null = null;
     const symList = allCryptoSymbols.map((s) => s.symbol);
@@ -1018,19 +1046,72 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     };
   }, [vaultReady, vaultVersion, allCryptoSymbols, settings.proxyEnabled, reloadNonce]);
 
-  const handleSelectSymbol = useCallback((nextSym: string, targetMarket: MarketType) => {
-    const normalized = nextSym.toUpperCase();
-    setActiveItem({ symbol: normalized, market: targetMarket });
+  const handleSelectSymbol = useCallback(
+    (nextSym: string, targetMarket: MarketType) => {
+      const normalized = nextSym.toUpperCase();
+      setActiveItem({ symbol: normalized, market: targetMarket });
 
-    const defaults = targetMarket === 'us' ? DEFAULT_US_SYMBOLS : DEFAULT_CRYPTO_SYMBOLS;
-    if (!defaults.some((s) => s.symbol === normalized)) {
+      const key = `${targetMarket}:${normalized}`;
+      const patch: Partial<AppSettings> = {};
+      if (removedWatchlistKeys.includes(key)) {
+        patch.watchlistRemovedKeys = removedWatchlistKeys.filter((k) => k !== key);
+      }
+
+      const defaults = targetMarket === 'us' ? DEFAULT_US_SYMBOLS : DEFAULT_CRYPTO_SYMBOLS;
+      if (!defaults.some((s) => s.symbol === normalized)) {
+        setCustomSymbols((prev) =>
+          prev.some((s) => s.symbol === normalized && s.market === targetMarket)
+            ? prev
+            : [...prev, getSymbolInfo(normalized, targetMarket)]
+        );
+        const existingSaved = settings.watchlistCustomItems ?? [];
+        if (!existingSaved.some((x) => x.symbol === normalized && x.market === targetMarket)) {
+          patch.watchlistCustomItems = [
+            ...existingSaved,
+            { symbol: normalized, market: targetMarket },
+          ];
+        }
+      }
+
+      if (Object.keys(patch).length > 0) {
+        handleUpdateSettings(patch);
+      }
+    },
+    [handleUpdateSettings, removedWatchlistKeys, settings.watchlistCustomItems]
+  );
+
+  const handleRemoveFromWatchlist = useCallback(
+    (item: SymbolInfo) => {
+      const key = `${item.market}:${item.symbol}`;
+      const defaults = item.market === 'us' ? DEFAULT_US_SYMBOLS : DEFAULT_CRYPTO_SYMBOLS;
+      const isDefault = defaults.some((s) => s.symbol === item.symbol);
+
       setCustomSymbols((prev) =>
-        prev.some((s) => s.symbol === normalized && s.market === targetMarket)
-          ? prev
-          : [...prev, getSymbolInfo(normalized, targetMarket)]
+        prev.filter((s) => !(s.symbol === item.symbol && s.market === item.market))
       );
-    }
-  }, []);
+      const nextCustom = (settings.watchlistCustomItems ?? []).filter(
+        (s) => !(s.symbol === item.symbol && s.market === item.market)
+      );
+      const nextRemoved =
+        isDefault && !removedWatchlistKeys.includes(key)
+          ? [...removedWatchlistKeys, key]
+          : removedWatchlistKeys;
+      handleUpdateSettings({
+        watchlistCustomItems: nextCustom,
+        watchlistRemovedKeys: nextRemoved,
+      });
+      showQuickToast(
+        `已从自选行情移除 ${item.displayCode}`,
+        '按 Ctrl+K 搜索或右键菜单可随时恢复'
+      );
+    },
+    [handleUpdateSettings, removedWatchlistKeys, settings.watchlistCustomItems, showQuickToast]
+  );
+
+  const handleRestoreDefaultWatchlist = useCallback(() => {
+    handleUpdateSettings({ watchlistRemovedKeys: [] });
+    showQuickToast('已恢复默认自选行情列表');
+  }, [handleUpdateSettings, showQuickToast]);
 
   const handleToggleIndicator = useCallback((key: keyof IndicatorConfig) => {
     setIndicators((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -1480,6 +1561,24 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
           icon: <Zap size={14} />,
           onClick: () => handleJevScanWatchlist([item]),
         },
+        { type: 'divider' },
+        {
+          type: 'item',
+          label: `从自选行情移除 ${item.displayCode}`,
+          icon: <Trash2 size={14} />,
+          danger: true,
+          onClick: () => handleRemoveFromWatchlist(item),
+        },
+        ...(removedWatchlistKeys.length > 0
+          ? [
+              {
+                type: 'item' as const,
+                label: `恢复默认自选列表 (${removedWatchlistKeys.length})`,
+                icon: <RefreshCw size={14} />,
+                onClick: handleRestoreDefaultWatchlist,
+              },
+            ]
+          : []),
       ];
 
       setContextMenu({
@@ -1491,9 +1590,12 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     [
       copyToClipboard,
       handleJevScanWatchlist,
+      handleRemoveFromWatchlist,
+      handleRestoreDefaultWatchlist,
       handleSelectSymbol,
       handleUpdateNewsConfig,
       newsConfig.targets,
+      removedWatchlistKeys.length,
       showQuickToast,
       tickers,
     ]
@@ -1626,7 +1728,8 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
               <WatchlistPanel
                 activeMarket={market}
                 activeSymbol={symbol}
-                customSymbols={customSymbols}
+                customSymbols={mergedCustomSymbols}
+                removedKeys={removedWatchlistKeys}
                 tickers={tickers}
                 jevRegimes={jevRegimes}
                 jevConfigured={jevConfigured}
@@ -1634,6 +1737,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
                 onScanRegimes={handleJevScanWatchlist}
                 onSelectSymbol={handleSelectSymbol}
                 onRowContextMenu={handleWatchlistRowContextMenu}
+                onRestoreDefaults={handleRestoreDefaultWatchlist}
               />
             ) : (
               <NewsMonitorPanel

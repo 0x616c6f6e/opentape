@@ -18,6 +18,7 @@ interface WatchlistPanelProps {
   activeMarket: MarketType;
   activeSymbol: string;
   customSymbols: SymbolInfo[];
+  removedKeys: string[];
   tickers: Record<string, TickerData>;
   jevRegimes: Record<string, JevRegimeSignal>;
   jevConfigured: boolean;
@@ -25,12 +26,14 @@ interface WatchlistPanelProps {
   onScanRegimes: (items: SymbolInfo[]) => void;
   onSelectSymbol: (symbol: string, market: MarketType) => void;
   onRowContextMenu?: (e: React.MouseEvent, item: SymbolInfo) => void;
+  onRestoreDefaults?: () => void;
 }
 
 export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
   activeMarket,
   activeSymbol,
   customSymbols,
+  removedKeys,
   tickers,
   jevRegimes,
   jevConfigured,
@@ -38,27 +41,34 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
   onScanRegimes,
   onSelectSymbol,
   onRowContextMenu,
+  onRestoreDefaults,
 }) => {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<WatchlistFilter>('all');
 
+  const removedSet = useMemo(() => new Set(removedKeys), [removedKeys]);
+
   const usSymbols = useMemo(() => {
     const map = new Map<string, SymbolInfo>();
-    for (const s of DEFAULT_US_SYMBOLS) map.set(s.symbol, s);
+    for (const s of DEFAULT_US_SYMBOLS) {
+      if (!removedSet.has(`us:${s.symbol}`)) map.set(s.symbol, s);
+    }
     for (const s of customSymbols) {
-      if (s.market === 'us') map.set(s.symbol, s);
+      if (s.market === 'us' && !removedSet.has(`us:${s.symbol}`)) map.set(s.symbol, s);
     }
     return Array.from(map.values());
-  }, [customSymbols]);
+  }, [customSymbols, removedSet]);
 
   const cryptoSymbols = useMemo(() => {
     const map = new Map<string, SymbolInfo>();
-    for (const s of DEFAULT_CRYPTO_SYMBOLS) map.set(s.symbol, s);
+    for (const s of DEFAULT_CRYPTO_SYMBOLS) {
+      if (!removedSet.has(`crypto:${s.symbol}`)) map.set(s.symbol, s);
+    }
     for (const s of customSymbols) {
-      if (s.market === 'crypto') map.set(s.symbol, s);
+      if (s.market === 'crypto' && !removedSet.has(`crypto:${s.symbol}`)) map.set(s.symbol, s);
     }
     return Array.from(map.values());
-  }, [customSymbols]);
+  }, [customSymbols, removedSet]);
 
   const matchesQuery = (s: SymbolInfo, q: string) =>
     !q ||
@@ -236,7 +246,16 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
 
         {filteredUs.length === 0 && filteredCrypto.length === 0 && (
           <div style={{ padding: '20px 12px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: 12 }}>
-            无匹配标的，按 Ctrl+K 可搜索全市场任意代码
+            <div>无匹配标的，按 Ctrl+K 可搜索全市场任意代码</div>
+            {removedKeys.length > 0 && onRestoreDefaults && (
+              <button
+                className="tv-btn"
+                style={{ marginTop: 10, height: 28, fontSize: 12 }}
+                onClick={onRestoreDefaults}
+              >
+                恢复默认自选 ({removedKeys.length})
+              </button>
+            )}
           </div>
         )}
       </div>

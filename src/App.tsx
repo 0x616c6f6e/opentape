@@ -89,6 +89,10 @@ import {
   analyzeNewsWithAI,
 } from './services/aiAnalysisService';
 import {
+  sendWebhookSignal,
+  WebhookSignalPayload,
+} from './services/webhookService';
+import {
   JevNewsScore,
   JevRegimeSignal,
   scanSymbolRegimeWithJev,
@@ -150,6 +154,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
   const [newsError, setNewsError] = useState<string | null>(null);
   const [breakingToast, setBreakingToast] = useState<NewsArticle | null>(null);
   const seenNewsIdsRef = useRef<Set<string>>(new Set());
+  const pushedWebhookIdsRef = useRef<Set<string>>(new Set());
   const newsHydratedRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -377,8 +382,117 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     [jevConfigured, tickers, handleOpenSettings, settings]
   );
 
+  const showQuickToast = useCallback(
+    (title: string, detail?: string, tone: 'info' | 'alert' = 'info', durationMs = 3200) => {
+      setQuickToast({ title, detail, tone });
+      if (quickToastTimerRef.current !== null) {
+        window.clearTimeout(quickToastTimerRef.current);
+      }
+      quickToastTimerRef.current = window.setTimeout(() => setQuickToast(null), durationMs);
+    },
+    []
+  );
+
+  const webhookConfigured = Boolean(secretStatus.webhookUrl?.configured);
+
+  const maybeAutoPushWebhook = useCallback(
+    async (dedupeKey: string, signal: WebhookSignalPayload) => {
+      if (!settings.webhookEnabled || !webhookConfigured) return;
+      if (pushedWebhookIdsRef.current.has(dedupeKey)) return;
+
+      if (signal.type === 'ai_news' && !settings.webhookPushOnAINews) return;
+      if (signal.type === 'jev_news' && !settings.webhookPushOnJevSignal) return;
+      if (signal.type === 'price_alert' && !settings.webhookPushOnPriceAlert) return;
+
+      if (signal.type === 'ai_news' || signal.type === 'jev_news') {
+        const minScore = settings.webhookMinImpact || 7;
+        if ((signal.impactScore ?? 0) < minScore) return;
+        if (settings.webhookSentimentFilter === 'directional' && signal.sentiment === 'neutral') {
+          return;
+        }
+      }
+
+      pushedWebhookIdsRef.current.add(dedupeKey);
+      try {
+        const res = await sendWebhookSignal(signal, { format: settings.webhookFormat });
+        showQuickToast(
+          `📡 已自动推送信号到 Webhook · ${signal.symbol}`,
+          `${res.format} (${res.ms}ms)`,
+          'info',
+          3600
+        );
+      } catch (err) {
+        pushedWebhookIdsRef.current.delete(dedupeKey);
+        showQuickToast(
+          'Webhook 信号推送失败',
+          err instanceof Error ? err.message : '请检查 Webhook 地址',
+          'alert',
+          4500
+        );
+      }
+    },
+    [
+      settings.webhookEnabled,
+      settings.webhookFormat,
+      settings.webhookMinImpact,
+      settings.webhookPushOnAINews,
+      settings.webhookPushOnJevSignal,
+      settings.webhookPushOnPriceAlert,
+      settings.webhookSentimentFilter,
+      showQuickToast,
+      webhookConfigured,
+    ]
+  );
+
+  const handleManualPushNewsWebhook = useCallback(
+    async (article: NewsArticle, insight: AINewsInsight) => {
+      if (!webhookConfigured) {
+        handleOpenSettings('webhook');
+        return;
+      }
+      try {
+        const res = await sendWebhookSignal(
+          {
+            type: 'ai_news',
+            symbol: article.symbol,
+            market: article.market,
+            sentiment: insight.sentiment,
+            impactScore: insight.impactScore,
+            novelty: insight.novelty,
+            title: article.title,
+            summary: insight.zhSummary,
+            reason: insight.reason,
+            source: article.source,
+            tier: insight.tier,
+            model: insight.provider ? `${insight.provider}·${insight.model}` : insight.model,
+            url: article.url,
+          },
+          { format: settings.webhookFormat }
+        );
+        showQuickToast(
+          `📡 已推送 ${article.symbol} 信号到 Webhook`,
+          `${res.format} (${res.ms}ms)`,
+          'info',
+          3000
+        );
+      } catch (err) {
+        showQuickToast(
+          'Webhook 推送失败',
+          err instanceof Error ? err.message : '请检查 Webhook 配置',
+          'alert',
+          4500
+        );
+      }
+    },
+    [handleOpenSettings, settings.webhookFormat, showQuickToast, webhookConfigured]
+  );
+
   const handleAnalyzeNews = useCallback(
-    async (article: NewsArticle, tier: AITier = 'L2') => {
+    async (
+      article: NewsArticle,
+      tier: AITier = 'L2',
+      options?: { allowWebhookPush?: boolean }
+    ) => {
       if (!isAIModuleConfigured(settings, secretStatus, tier)) {
         handleOpenSettings('ai');
         return;
@@ -387,6 +501,23 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
       try {
         const insight = await analyzeNewsWithAI(article, settings, tier);
         setAiInsights((prev) => ({ ...prev, [article.id]: insight }));
+        if (options?.allowWebhookPush) {
+          void maybeAutoPushWebhook(`ai:${article.id}`, {
+            type: 'ai_news',
+            symbol: article.symbol,
+            market: article.market,
+            sentiment: insight.sentiment,
+            impactScore: insight.impactScore,
+            novelty: insight.novelty,
+            title: article.title,
+            summary: insight.zhSummary,
+            reason: insight.reason,
+            source: article.source,
+            tier: insight.tier,
+            model: insight.provider ? `${insight.provider}·${insight.model}` : insight.model,
+            url: article.url,
+          });
+        }
       } catch (err) {
         setNewsError(err instanceof Error ? err.message : 'AI 新闻解读失败');
       } finally {
@@ -397,7 +528,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         });
       }
     },
-    [secretStatus, handleOpenSettings, settings]
+    [secretStatus, handleOpenSettings, maybeAutoPushWebhook, settings]
   );
 
   const handleBatchAnalyzeTop = useCallback(
@@ -463,6 +594,21 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
             if (settings.jevHighImpactOnlyAlert && jevScore.impactScore10 < 7) {
               shouldAlert = false;
             }
+            void maybeAutoPushWebhook(`jev:${top.id}`, {
+              type: 'jev_news',
+              symbol: top.symbol,
+              market: top.market,
+              sentiment: jevScore.sentiment,
+              impactScore: jevScore.impactScore10,
+              novelty: `突发概率 ${(jevScore.breakingProb * 100).toFixed(0)}%`,
+              title: top.title,
+              summary: top.summary || top.title,
+              reason: `Jev 方向置信 ${(jevScore.sentimentConfidence * 100).toFixed(0)}%`,
+              source: top.source,
+              tier: 'Jev',
+              model: settings.jevModel || 'jev-latest',
+              url: top.url,
+            });
           } catch {
             // Fall through to standard alert if Jev temporarily unavailable
           }
@@ -481,7 +627,9 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         }
 
         if (settings.aiAutoAnalyzeNews && aiL1Configured) {
-          handleAnalyzeNews(top, 'L1');
+          for (const item of newlyArrived.slice(0, 3)) {
+            void handleAnalyzeNews(item, 'L1', { allowWebhookPush: true });
+          }
         }
       }
     } catch (err) {
@@ -495,6 +643,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     jevConfigured,
     aiL1Configured,
     handleAnalyzeNews,
+    maybeAutoPushWebhook,
     newsConfig.includeCnMacro,
     newsConfig.keywords,
     newsConfig.soundAlert,
@@ -894,17 +1043,6 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     [alertsByKey, drawingKey]
   );
 
-  const showQuickToast = useCallback(
-    (title: string, detail?: string, tone: 'info' | 'alert' = 'info', durationMs = 3200) => {
-      setQuickToast({ title, detail, tone });
-      if (quickToastTimerRef.current !== null) {
-        window.clearTimeout(quickToastTimerRef.current);
-      }
-      quickToastTimerRef.current = window.setTimeout(() => setQuickToast(null), durationMs);
-    },
-    []
-  );
-
   const copyToClipboard = useCallback(
     (text: string, label: string) => {
       const done = () => showQuickToast(label, text, 'info', 2400);
@@ -1028,7 +1166,27 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         // ignore browser notification restrictions
       }
     }
-  }, [alertsByKey, showQuickToast, tickers]);
+
+    for (const hitItem of newlyTriggered) {
+      const hitInfo = getSymbolInfo(hitItem.alert.symbol, hitItem.alert.market);
+      const tFmt = formatPrice(hitItem.alert.price, hitInfo.pricePrecision);
+      const cFmt = formatPrice(hitItem.currentPrice, hitInfo.pricePrecision);
+      void maybeAutoPushWebhook(`alert:${hitItem.alert.id}`, {
+        type: 'price_alert',
+        symbol: hitItem.alert.symbol,
+        market: hitItem.alert.market,
+        sentiment: hitItem.alert.direction === 'above' ? 'bullish' : 'bearish',
+        title: `${hitInfo.displayCode} 价格${
+          hitItem.alert.direction === 'above' ? '向上突破' : '向下跌破'
+        } ${tFmt}`,
+        summary: `当前实时价 ${cFmt}，已触发设定预警价 ${tFmt}`,
+        source: 'OpenTape 实时行情',
+        price: hitItem.currentPrice,
+        targetPrice: hitItem.alert.price,
+        direction: hitItem.alert.direction,
+      });
+    }
+  }, [alertsByKey, maybeAutoPushWebhook, showQuickToast, tickers]);
 
   const handleToolComplete = useCallback(() => {
     setActiveTool('crosshair');
@@ -1486,6 +1644,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
                 aiInsights={aiInsights}
                 analyzingIds={analyzingIds}
                 aiConfigured={aiConfigured}
+                webhookConfigured={webhookConfigured}
                 jevScores={jevScores}
                 jevConfigured={jevConfigured}
                 jevScreening={jevScreeningNews}
@@ -1496,6 +1655,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
                 onUpdateConfig={handleUpdateNewsConfig}
                 onCollectNow={runNewsCollection}
                 onAnalyzeNews={handleAnalyzeNews}
+                onPushNewsWebhook={handleManualPushNewsWebhook}
                 onBatchAnalyzeTop={handleBatchAnalyzeTop}
                 onJevScreenBatch={handleJevScreenBatch}
                 onSelectSymbol={handleSelectSymbol}

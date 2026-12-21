@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  BellRing,
   CheckCircle2,
   Globe,
   Palette,
@@ -27,16 +28,21 @@ import {
   ProxyTestResult,
   resolveAIModuleEndpoint,
   testProxyConnectivity,
+  WebhookFormat,
 } from '../types/settings';
 import { fetchAvailableAIModels, testAIConnection } from '../services/aiAnalysisService';
 import { testJevConnection } from '../services/jevService';
+import {
+  testWebhookConnection,
+  WEBHOOK_FORMAT_LABELS,
+} from '../services/webhookService';
 import {
   GoogleUser,
   SecretFieldName,
   UserVaultSecretStatus,
 } from '../services/authService';
 
-export type SettingsTab = 'appearance' | 'chart' | 'network' | 'ai';
+export type SettingsTab = 'appearance' | 'chart' | 'network' | 'ai' | 'webhook';
 
 interface SettingsModalProps {
   open: boolean;
@@ -75,6 +81,7 @@ const EMPTY_DRAFTS: Record<SecretFieldName, string> = {
   aiKeyCustom: '',
   jevApiKey: '',
   proxyUrl: '',
+  webhookUrl: '',
 };
 
 const MODULE_META_LIST: Array<{
@@ -108,7 +115,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ProxyTestResult | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
-  const [editingProvider, setEditingProvider] = useState<AIProviderPreset>(
+  const [aiStep, setAiStep] = useState<'providers' | 'modules'>('providers');
+  const [editingProvider, setEditingProvider] = useState<AIProviderPreset | 'jev'>(
     settings.aiProvider || 'openai'
   );
   const [aiTesting, setAiTesting] = useState(false);
@@ -123,6 +131,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   >({});
   const [jevTesting, setJevTesting] = useState(false);
   const [jevTestMsg, setJevTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [webhookTesting, setWebhookTesting] = useState(false);
+  const [webhookTestMsg, setWebhookTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Local draft inputs for secrets (cleared immediately after encrypted save to server!)
   const [drafts, setDrafts] = useState<Record<SecretFieldName, string>>({ ...EMPTY_DRAFTS });
@@ -133,12 +143,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (open) {
       setTab(initialTab);
+      setAiStep('providers');
       setEditingProvider(settings.aiProvider || 'openai');
       setTestResult(null);
       setTestError(null);
       setAiTestMsg(null);
       setSlotTestStatus({});
       setJevTestMsg(null);
+      setWebhookTestMsg(null);
       setSavedNotice(null);
       setSaveError(null);
       setDrafts({ ...EMPTY_DRAFTS });
@@ -430,6 +442,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handleTestWebhook = async () => {
+    setWebhookTesting(true);
+    setWebhookTestMsg(null);
+    try {
+      const res = await testWebhookConnection({
+        format: settings.webhookFormat,
+        webhookUrl: drafts.webhookUrl.trim(),
+      });
+      setWebhookTestMsg({
+        ok: true,
+        text: `测试信号推送成功 · ${res.format} (${res.ms}ms)`,
+      });
+    } catch (err) {
+      setWebhookTestMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Webhook 测试失败',
+      });
+    } finally {
+      setWebhookTesting(false);
+    }
+  };
+
   return (
     <div className="tv-modal-backdrop" onMouseDown={onClose}>
       <div className="tv-settings-modal" onMouseDown={(e) => e.stopPropagation()}>
@@ -479,6 +513,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             >
               <Sparkles size={15} />
               <span>AI 分析引擎</span>
+            </button>
+            <button
+              className={`tv-settings-nav-item ${tab === 'webhook' ? 'active' : ''}`}
+              onClick={() => setTab('webhook')}
+            >
+              <BellRing size={15} />
+              <span>信号推送</span>
             </button>
           </nav>
 
@@ -815,490 +856,837 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {tab === 'ai' && (
               <div className="tv-settings-section">
-                {/* System 1: TypeSafe AI Jev */}
-                <div className="tv-jev-settings-card">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-                    <Zap size={15} style={{ color: '#f59e0b' }} />
-                    <span className="tv-setting-label">
-                      System 1 · Jev 极速决策引擎（TypeSafe AI）
-                    </span>
-                  </div>
-                  <div className="tv-setting-desc" style={{ marginBottom: 10 }}>
-                    70~300ms 强类型概率决策模型，专用于「目标新闻毫秒级初筛」与「自选池实时状态扫描」
-                  </div>
-
-                  <div className="tv-setting-block">
-                    <div className="tv-setting-label">
-                      TypeSafe AI (Jev) API Key
-                      {secretStatus.jevApiKey.configured && (
-                        <span className="tv-server-key-badge">
-                          ✓ 已保存 ({secretStatus.jevApiKey.masked})
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-                      <input
-                        className="tv-input"
-                        type="password"
-                        value={drafts.jevApiKey}
-                        onChange={(e) => setDrafts((p) => ({ ...p, jevApiKey: e.target.value }))}
-                        placeholder={
-                          secretStatus.jevApiKey.configured
-                            ? '已加密保存（输入新 Key 点击保存可覆盖）'
-                            : '粘贴 TYPESAFE_API_KEY...'
-                        }
-                      />
-                      <button
-                        className="tv-btn tv-btn-primary"
-                        style={{ height: 32, padding: '0 12px' }}
-                        disabled={!drafts.jevApiKey.trim() || savingField === 'jevApiKey'}
-                        onClick={() => commitSecret('jevApiKey')}
-                      >
-                        保存
-                      </button>
-                      {secretStatus.jevApiKey.configured && (
-                        <button
-                          className="tv-btn tv-btn-icon"
-                          style={{ height: 32, width: 32 }}
-                          onClick={() => clearSecret('jevApiKey')}
-                          title="清除 Jev Key"
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      )}
-                      <button
-                        className="tv-btn active"
-                        style={{ height: 32, padding: '0 10px' }}
-                        disabled={jevTesting}
-                        onClick={handleTestJev}
-                      >
-                        {jevTesting ? '测试中' : '测试'}
-                      </button>
-                    </div>
-                    {jevTestMsg && (
-                      <div
-                        className={`tv-probe-box ${jevTestMsg.ok ? '' : 'error'}`}
-                        style={{ color: jevTestMsg.ok ? '#26a69a' : undefined }}
-                      >
-                        {jevTestMsg.ok ? '✓ ' : '✕ '}
-                        {jevTestMsg.text}
-                      </div>
-                    )}
-                  </div>
-
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: 8, marginTop: 10 }}>
-                    <div className="tv-setting-block">
-                      <div className="tv-setting-label" style={{ fontSize: 12 }}>Endpoint</div>
-                      <input
-                        className="tv-input"
-                        value={settings.jevEndpoint}
-                        onChange={(e) => onUpdate({ jevEndpoint: e.target.value })}
-                        placeholder="https://api.typesafe.ai/v1/systemone"
-                      />
-                    </div>
-                    <div className="tv-setting-block">
-                      <div className="tv-setting-label" style={{ fontSize: 12 }}>Model</div>
-                      <input
-                        className="tv-input"
-                        value={settings.jevModel}
-                        onChange={(e) => onUpdate({ jevModel: e.target.value })}
-                        placeholder="jev-latest"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="tv-setting-row" style={{ marginTop: 10 }}>
-                    <div>
-                      <div className="tv-setting-label" style={{ fontSize: 12.5 }}>
-                        新抓取新闻自动 Jev 毫秒初筛
-                      </div>
-                      <div className="tv-setting-desc">发现新目标新闻时自动打方向概率、影响分与突发概率</div>
-                    </div>
-                    <button
-                      role="switch"
-                      aria-checked={settings.jevAutoScreenNews}
-                      className={`tv-switch ${settings.jevAutoScreenNews ? 'on' : ''}`}
-                      onClick={() => onUpdate({ jevAutoScreenNews: !settings.jevAutoScreenNews })}
-                    >
-                      <span className="tv-switch-thumb" />
-                    </button>
-                  </div>
-
-                  <div className="tv-setting-row" style={{ marginTop: 8 }}>
-                    <div>
-                      <div className="tv-setting-label" style={{ fontSize: 12.5 }}>
-                        仅 Jev 判定高影响（≥7分）才弹窗响铃
-                      </div>
-                      <div className="tv-setting-desc">开启后自动屏蔽低分水文告警，只推送重大突发消息</div>
-                    </div>
-                    <button
-                      role="switch"
-                      aria-checked={settings.jevHighImpactOnlyAlert}
-                      className={`tv-switch ${settings.jevHighImpactOnlyAlert ? 'on' : ''}`}
-                      onClick={() =>
-                        onUpdate({ jevHighImpactOnlyAlert: !settings.jevHighImpactOnlyAlert })
-                      }
-                    >
-                      <span className="tv-switch-thumb" />
-                    </button>
-                  </div>
-                </div>
-
-                {/* System 2: Multi-Provider Key Pool + Independent Module Routing */}
+                {/* Clean 2-Step AI Setup Flow */}
                 {(() => {
-                  const activeMeta = AI_PROVIDER_PRESETS[editingProvider];
-                  const activeKeyField = AI_PROVIDER_SECRET_MAP[editingProvider];
-                  const activeKeyStatus = getProviderSecretStatus(editingProvider);
-                  const activeChannel = getProviderChannel(editingProvider);
-                  const activeFetched = fetchedModelsByProvider[editingProvider] ?? [];
+                  const configuredCount =
+                    AI_PROVIDER_IDS.filter((pid) => getProviderSecretStatus(pid).configured).length +
+                    (secretStatus.jevApiKey.configured ? 1 : 0);
 
                   return (
                     <>
-                      <div className="tv-setting-block">
-                        <div className="tv-setting-label">
-                          第一步 · AI 服务商密钥库（支持同时配置多个服务商）
-                        </div>
-                        <div className="tv-setting-desc">
-                          每个服务商的 API Key、Base URL 与协议各自独立加密保存；点选下方卡片配置对应密钥，不会覆盖各模块分配
-                        </div>
+                      <div className="tv-ai-stepper">
+                        <button
+                          className={`tv-ai-step-btn ${aiStep === 'providers' ? 'active' : ''}`}
+                          onClick={() => setAiStep('providers')}
+                        >
+                          <span className="tv-ai-step-title">① 服务商 Key / Base URL</span>
+                          <span className="tv-ai-step-badge">{configuredCount} 已配置</span>
+                        </button>
+                        <button
+                          className={`tv-ai-step-btn ${aiStep === 'modules' ? 'active' : ''}`}
+                          onClick={() => setAiStep('modules')}
+                        >
+                          <span className="tv-ai-step-title">② 各模块使用的 AI</span>
+                          <span className="tv-ai-step-badge">5 个模块</span>
+                        </button>
+                      </div>
 
-                        <div className="tv-provider-pool-grid">
-                          {AI_PROVIDER_IDS.map((pid) => {
-                            const meta = AI_PROVIDER_PRESETS[pid];
-                            const keySt = getProviderSecretStatus(pid);
-                            const isSelected = editingProvider === pid;
-                            return (
+                      {/* STEP 1: Configure each AI server's Key & Base URL */}
+                      {aiStep === 'providers' && (
+                        <>
+                          <div className="tv-setting-block">
+                            <div className="tv-setting-desc">
+                              先点选下方你要使用的 AI 服务商，分别填入 API Key 和 Base URL 并保存；配置好后再切到「② 各模块使用的 AI」自由分配
+                            </div>
+                            <div className="tv-provider-tab-bar" style={{ marginTop: 8 }}>
+                              {AI_PROVIDER_IDS.map((pid) => {
+                                const meta = AI_PROVIDER_PRESETS[pid];
+                                const ok = getProviderSecretStatus(pid).configured;
+                                return (
+                                  <button
+                                    key={pid}
+                                    className={`tv-provider-tab ${
+                                      editingProvider === pid ? 'active' : ''
+                                    }`}
+                                    onClick={() => {
+                                      setEditingProvider(pid);
+                                      setAiTestMsg(null);
+                                    }}
+                                  >
+                                    <span>{meta.shortName}</span>
+                                    {ok && <span className="tv-provider-tab-ok">✓</span>}
+                                  </button>
+                                );
+                              })}
                               <button
-                                key={pid}
-                                className={`tv-provider-pill-card ${isSelected ? 'active' : ''}`}
+                                className={`tv-provider-tab ${
+                                  editingProvider === 'jev' ? 'active' : ''
+                                }`}
                                 onClick={() => {
-                                  setEditingProvider(pid);
-                                  setAiTestMsg(null);
+                                  setEditingProvider('jev');
+                                  setJevTestMsg(null);
                                 }}
                               >
-                                <div className="tv-provider-pill-top">
-                                  <span className="tv-provider-pill-name">{meta.name}</span>
-                                  {keySt.configured ? (
-                                    <span className="tv-provider-key-dot on">✓ 已配 Key</span>
-                                  ) : pid === 'custom' ? (
-                                    <span className="tv-provider-key-dot">可免密</span>
-                                  ) : (
-                                    <span className="tv-provider-key-dot">未配置</span>
-                                  )}
-                                </div>
-                                <div className="tv-provider-pill-sub">{meta.tagline}</div>
+                                <Zap size={12} style={{ color: '#f59e0b' }} />
+                                <span>Jev 极速</span>
+                                {secretStatus.jevApiKey.configured && (
+                                  <span className="tv-provider-tab-ok">✓</span>
+                                )}
                               </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      {/* Selected Provider Editor Box */}
-                      <div className="tv-provider-editor-box">
-                        <div className="tv-provider-editor-head">
-                          <span className="tv-setting-label">
-                            正在配置：{activeMeta.name}
-                            {activeKeyStatus.configured && (
-                              <span className="tv-server-key-badge">
-                                ✓ 已加密保存 ({activeKeyStatus.masked})
-                              </span>
-                            )}
-                          </span>
-                          <button
-                            className="tv-preset-chip"
-                            onClick={() => handleApplyProviderToAllModules(editingProvider)}
-                            title="快捷操作：把 L1/L2/L3/L4/翻译 全部设为当前服务商"
-                          >
-                            全部 5 个模块套用 {activeMeta.shortName}
-                          </button>
-                        </div>
-
-                        <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
-                          <input
-                            className="tv-input"
-                            type="password"
-                            value={drafts[activeKeyField]}
-                            onChange={(e) =>
-                              setDrafts((p) => ({ ...p, [activeKeyField]: e.target.value }))
-                            }
-                            placeholder={
-                              activeKeyStatus.configured
-                                ? `已加密保存（输入新的 ${activeMeta.shortName} Key 点保存可覆盖）`
-                                : `粘贴 ${activeMeta.name} API Key...`
-                            }
-                          />
-                          <button
-                            className="tv-btn tv-btn-primary"
-                            style={{ height: 32, padding: '0 12px' }}
-                            disabled={
-                              !drafts[activeKeyField].trim() || savingField === activeKeyField
-                            }
-                            onClick={() => commitSecret(activeKeyField)}
-                          >
-                            保存
-                          </button>
-                          {activeKeyStatus.configured && (
-                            <button
-                              className="tv-btn tv-btn-icon"
-                              style={{ height: 32, width: 32 }}
-                              onClick={() => clearSecret(activeKeyField)}
-                              title={`清除 ${activeMeta.name} API Key`}
-                            >
-                              <Trash2 size={14} />
-                            </button>
-                          )}
-                          <button
-                            className="tv-btn active"
-                            style={{ height: 32, padding: '0 10px' }}
-                            disabled={aiTesting}
-                            onClick={() => handleTestProviderChannel(editingProvider)}
-                          >
-                            {aiTesting ? '测中' : '测试'}
-                          </button>
-                        </div>
-
-                        <div style={{ display: 'flex', gap: 6, marginTop: 8, alignItems: 'center' }}>
-                          <input
-                            className="tv-input"
-                            value={activeChannel.baseUrl}
-                            onChange={(e) =>
-                              updateProviderChannel(editingProvider, { baseUrl: e.target.value })
-                            }
-                            placeholder={activeMeta.defaultBaseUrl}
-                          />
-                          <button
-                            className="tv-btn active"
-                            style={{ height: 32, padding: '0 10px', flexShrink: 0 }}
-                            disabled={fetchingModelsProvider === editingProvider}
-                            onClick={() => handleFetchModelsForProvider(editingProvider)}
-                            title={`从 ${activeMeta.name} 拉取可用模型列表`}
-                          >
-                            {fetchingModelsProvider === editingProvider ? '拉取中...' : '拉取模型'}
-                          </button>
-                        </div>
-
-                        <div className="tv-setting-row" style={{ marginTop: 8 }}>
-                          <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                            协议模式（sub2api 选「自动」即可）
-                          </span>
-                          <div className="tv-seg-group">
-                            {(
-                              [
-                                { id: 'auto', label: '自动' },
-                                { id: 'openai-chat', label: 'Chat' },
-                                { id: 'openai-responses', label: 'Responses' },
-                                { id: 'anthropic', label: 'Claude' },
-                              ] as Array<{ id: AIProtocol; label: string }>
-                            ).map((p) => (
-                              <button
-                                key={p.id}
-                                className={`tv-seg-btn ${
-                                  activeChannel.protocol === p.id ? 'active' : ''
-                                }`}
-                                onClick={() =>
-                                  updateProviderChannel(editingProvider, { protocol: p.id })
-                                }
-                              >
-                                {p.label}
-                              </button>
-                            ))}
+                            </div>
                           </div>
-                        </div>
 
-                        {activeMeta.needsProxyHint && (
-                          <div className="tv-setting-desc" style={{ marginTop: 6 }}>
-                            提示：{activeMeta.needsProxyHint}
-                          </div>
-                        )}
-
-                        {activeFetched.length > 0 && (
-                          <div className="tv-setting-desc" style={{ marginTop: 4, color: '#26a69a' }}>
-                            已缓存 {activeFetched.length} 个 {activeMeta.shortName} 可用模型，可在下方对应模块直接点选填入
-                          </div>
-                        )}
-
-                        {aiTestMsg && (
-                          <div
-                            className={`tv-probe-box ${aiTestMsg.ok ? '' : 'error'}`}
-                            style={{ color: aiTestMsg.ok ? '#26a69a' : undefined }}
-                          >
-                            {aiTestMsg.ok ? '✓ ' : '✕ '}
-                            {aiTestMsg.text}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Step 2: 5 Independent AI Module Assignments */}
-                      <div className="tv-setting-block">
-                        <div className="tv-setting-label">
-                          第二步 · 各 AI 模块独立混搭配置（L1 / L2 / L3 / L4 / 翻译）
-                        </div>
-                        <div className="tv-setting-desc">
-                          每个模块可自由指定不同服务商与模型（例如：L1 用 DeepSeek、L2 用 OpenAI、L3 用 Gemini、翻译用 DeepSeek）
-                        </div>
-
-                        <div className="tv-tier-config-grid">
-                          {MODULE_META_LIST.map((mod) => {
-                            const ep = resolveAIModuleEndpoint(settings, mod.id);
-                            const isFocused = activeModuleSlot === mod.id;
-                            const st = slotTestStatus[mod.id];
-                            const keyField = AI_PROVIDER_SECRET_MAP[ep.provider];
-                            const hasKey =
-                              isProviderKeyConfigured(
-                                ep.provider,
-                                secretStatus,
-                                settings.aiProvider
-                              ) || Boolean(drafts[keyField]?.trim());
-                            const modModels =
-                              fetchedModelsByProvider[ep.provider] &&
-                              fetchedModelsByProvider[ep.provider]!.length > 0
-                                ? fetchedModelsByProvider[ep.provider]!
-                                : AI_PROVIDER_PRESETS[ep.provider].models;
-
-                            return (
-                              <div
-                                key={mod.id}
-                                className={`tv-tier-slot ${mod.isTranslator ? 'translator' : ''} ${
-                                  isFocused ? 'focused' : ''
-                                }`}
-                                onClick={() => setActiveModuleSlot(mod.id)}
-                              >
-                                <div className="tv-tier-slot-head" style={{ justifyContent: 'space-between' }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-                                    <span
-                                      className={`tv-tier-slot-badge ${
-                                        mod.isTranslator ? 'translator' : ''
-                                      }`}
-                                    >
-                                      {mod.badge}
+                          {editingProvider === 'jev' ? (
+                            <div className="tv-provider-editor-box">
+                              <div className="tv-provider-editor-head">
+                                <span className="tv-setting-label">
+                                  TypeSafe AI · Jev 极速初筛引擎
+                                  {secretStatus.jevApiKey.configured && (
+                                    <span className="tv-server-key-badge">
+                                      ✓ 已加密保存 ({secretStatus.jevApiKey.masked})
                                     </span>
-                                    <span className="tv-tier-slot-desc">{mod.desc}</span>
-                                  </div>
+                                  )}
+                                </span>
+                              </div>
+                              <div className="tv-setting-desc" style={{ marginTop: 3 }}>
+                                70~300ms 强类型概率模型，专用于新闻毫秒初筛与自选池状态扫描
+                              </div>
 
-                                  <select
-                                    className="tv-slot-provider-select"
-                                    value={ep.provider}
-                                    onClick={(e) => e.stopPropagation()}
-                                    onChange={(e) => {
-                                      const nextPid = e.target.value as AIProviderPreset;
-                                      updateModuleSlot(mod.id, { provider: nextPid });
-                                      setSlotTestStatus((prev) => {
-                                        const next = { ...prev };
-                                        delete next[mod.id];
-                                        return next;
-                                      });
-                                    }}
+                              <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
+                                <input
+                                  className="tv-input"
+                                  type="password"
+                                  value={drafts.jevApiKey}
+                                  onChange={(e) =>
+                                    setDrafts((p) => ({ ...p, jevApiKey: e.target.value }))
+                                  }
+                                  placeholder={
+                                    secretStatus.jevApiKey.configured
+                                      ? '已加密保存（输入新 Key 点保存可覆盖）'
+                                      : '粘贴 TYPESAFE_API_KEY...'
+                                  }
+                                />
+                                <button
+                                  className="tv-btn tv-btn-primary"
+                                  style={{ height: 32, padding: '0 12px' }}
+                                  disabled={!drafts.jevApiKey.trim() || savingField === 'jevApiKey'}
+                                  onClick={() => commitSecret('jevApiKey')}
+                                >
+                                  保存
+                                </button>
+                                {secretStatus.jevApiKey.configured && (
+                                  <button
+                                    className="tv-btn tv-btn-icon"
+                                    style={{ height: 32, width: 32 }}
+                                    onClick={() => clearSecret('jevApiKey')}
+                                    title="清除 Jev Key"
                                   >
-                                    {AI_PROVIDER_IDS.map((pid) => {
-                                      const ok = isProviderKeyConfigured(
-                                        pid,
-                                        secretStatus,
-                                        settings.aiProvider
-                                      );
-                                      return (
-                                        <option key={pid} value={pid}>
-                                          {AI_PROVIDER_PRESETS[pid].name}
-                                          {pid === 'custom' ? '' : ok ? ' ✓' : ' (未配Key)'}
-                                        </option>
-                                      );
-                                    })}
-                                  </select>
-                                </div>
+                                    <Trash2 size={14} />
+                                  </button>
+                                )}
+                                <button
+                                  className="tv-btn active"
+                                  style={{ height: 32, padding: '0 10px' }}
+                                  disabled={jevTesting}
+                                  onClick={handleTestJev}
+                                >
+                                  {jevTesting ? '测中' : '测试'}
+                                </button>
+                              </div>
 
-                                <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                              <div
+                                style={{
+                                  display: 'grid',
+                                  gridTemplateColumns: '1fr 140px',
+                                  gap: 8,
+                                  marginTop: 10,
+                                }}
+                              >
+                                <div className="tv-setting-block">
+                                  <div className="tv-setting-label" style={{ fontSize: 12 }}>
+                                    Base Endpoint
+                                  </div>
                                   <input
                                     className="tv-input"
-                                    style={{ height: 30 }}
-                                    value={ep.model}
-                                    onFocus={() => setActiveModuleSlot(mod.id)}
-                                    onChange={(e) =>
-                                      updateModuleSlot(mod.id, { model: e.target.value })
-                                    }
-                                    placeholder={`输入 ${ep.providerShortName} 模型名...`}
+                                    value={settings.jevEndpoint}
+                                    onChange={(e) => onUpdate({ jevEndpoint: e.target.value })}
+                                    placeholder="https://api.typesafe.ai/v1/systemone"
                                   />
-                                  <button
-                                    className="tv-btn active"
-                                    style={{ height: 30, padding: '0 10px', fontSize: 11.5 }}
-                                    disabled={Boolean(st?.testing) || !ep.model.trim()}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleTestModuleSlot(mod.id);
-                                    }}
-                                  >
-                                    {st?.testing ? '测中' : '测试'}
-                                  </button>
                                 </div>
+                                <div className="tv-setting-block">
+                                  <div className="tv-setting-label" style={{ fontSize: 12 }}>
+                                    Model
+                                  </div>
+                                  <input
+                                    className="tv-input"
+                                    value={settings.jevModel}
+                                    onChange={(e) => onUpdate({ jevModel: e.target.value })}
+                                    placeholder="jev-latest"
+                                  />
+                                </div>
+                              </div>
 
-                                {!hasKey && (
-                                  <div className="tv-slot-warn-row">
-                                    <span>⚠ {ep.providerName} 尚未保存 API Key</span>
+                              <div className="tv-setting-row" style={{ marginTop: 10 }}>
+                                <div>
+                                  <div className="tv-setting-label" style={{ fontSize: 12.5 }}>
+                                    新抓取新闻自动 Jev 毫秒初筛
+                                  </div>
+                                  <div className="tv-setting-desc">
+                                    自动打方向概率、影响分与突发概率
+                                  </div>
+                                </div>
+                                <button
+                                  role="switch"
+                                  aria-checked={settings.jevAutoScreenNews}
+                                  className={`tv-switch ${settings.jevAutoScreenNews ? 'on' : ''}`}
+                                  onClick={() =>
+                                    onUpdate({ jevAutoScreenNews: !settings.jevAutoScreenNews })
+                                  }
+                                >
+                                  <span className="tv-switch-thumb" />
+                                </button>
+                              </div>
+
+                              <div className="tv-setting-row" style={{ marginTop: 8 }}>
+                                <div>
+                                  <div className="tv-setting-label" style={{ fontSize: 12.5 }}>
+                                    仅 Jev 判定高影响（≥7分）才弹窗响铃
+                                  </div>
+                                  <div className="tv-setting-desc">自动过滤低分水文告警</div>
+                                </div>
+                                <button
+                                  role="switch"
+                                  aria-checked={settings.jevHighImpactOnlyAlert}
+                                  className={`tv-switch ${
+                                    settings.jevHighImpactOnlyAlert ? 'on' : ''
+                                  }`}
+                                  onClick={() =>
+                                    onUpdate({
+                                      jevHighImpactOnlyAlert: !settings.jevHighImpactOnlyAlert,
+                                    })
+                                  }
+                                >
+                                  <span className="tv-switch-thumb" />
+                                </button>
+                              </div>
+
+                              {jevTestMsg && (
+                                <div
+                                  className={`tv-probe-box ${jevTestMsg.ok ? '' : 'error'}`}
+                                  style={{ color: jevTestMsg.ok ? '#26a69a' : undefined }}
+                                >
+                                  {jevTestMsg.ok ? '✓ ' : '✕ '}
+                                  {jevTestMsg.text}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            (() => {
+                              const pid = editingProvider;
+                              const activeMeta = AI_PROVIDER_PRESETS[pid];
+                              const activeKeyField = AI_PROVIDER_SECRET_MAP[pid];
+                              const activeKeyStatus = getProviderSecretStatus(pid);
+                              const activeChannel = getProviderChannel(pid);
+                              const activeFetched = fetchedModelsByProvider[pid] ?? [];
+
+                              return (
+                                <div className="tv-provider-editor-box">
+                                  <div className="tv-provider-editor-head">
+                                    <span className="tv-setting-label">
+                                      {activeMeta.name}
+                                      {activeKeyStatus.configured && (
+                                        <span className="tv-server-key-badge">
+                                          ✓ 已保存 ({activeKeyStatus.masked})
+                                        </span>
+                                      )}
+                                    </span>
                                     <button
-                                      className="tv-slot-link-btn"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setEditingProvider(ep.provider);
-                                        setAiTestMsg(null);
-                                      }}
+                                      className="tv-preset-chip"
+                                      onClick={() => handleApplyProviderToAllModules(pid)}
+                                      title="快捷操作：把 L1/L2/L3/L4/翻译 全部设为当前服务商"
                                     >
-                                      去上方配置
+                                      5 个模块全部套用 {activeMeta.shortName}
                                     </button>
                                   </div>
-                                )}
-
-                                {st?.text && (
-                                  <div
-                                    style={{
-                                      marginTop: 4,
-                                      fontSize: 11,
-                                      color: st.ok ? '#26a69a' : '#ef5350',
-                                      wordBreak: 'break-word',
-                                    }}
-                                  >
-                                    {st.text}
+                                  <div className="tv-setting-desc" style={{ marginTop: 3 }}>
+                                    {activeMeta.tagline}
                                   </div>
-                                )}
 
-                                {isFocused && (
-                                  <div className="tv-preset-row" style={{ marginTop: 6 }}>
-                                    <span style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
-                                      {ep.providerShortName} 快捷模型：
-                                    </span>
-                                    {modModels.slice(0, 10).map((m) => (
+                                  <div className="tv-setting-block" style={{ marginTop: 10 }}>
+                                    <div className="tv-setting-label" style={{ fontSize: 12 }}>
+                                      API Key（按账号加密保存）
+                                    </div>
+                                    <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                                      <input
+                                        className="tv-input"
+                                        type="password"
+                                        value={drafts[activeKeyField]}
+                                        onChange={(e) =>
+                                          setDrafts((p) => ({
+                                            ...p,
+                                            [activeKeyField]: e.target.value,
+                                          }))
+                                        }
+                                        placeholder={
+                                          activeKeyStatus.configured
+                                            ? `已加密保存（输入新 ${activeMeta.shortName} Key 点保存可覆盖）`
+                                            : `粘贴 ${activeMeta.name} API Key...`
+                                        }
+                                      />
                                       <button
-                                        key={m}
-                                        className={`tv-preset-chip ${ep.model === m ? 'active' : ''}`}
+                                        className="tv-btn tv-btn-primary"
+                                        style={{ height: 32, padding: '0 12px' }}
+                                        disabled={
+                                          !drafts[activeKeyField].trim() ||
+                                          savingField === activeKeyField
+                                        }
+                                        onClick={() => commitSecret(activeKeyField)}
+                                      >
+                                        保存
+                                      </button>
+                                      {activeKeyStatus.configured && (
+                                        <button
+                                          className="tv-btn tv-btn-icon"
+                                          style={{ height: 32, width: 32 }}
+                                          onClick={() => clearSecret(activeKeyField)}
+                                          title={`清除 ${activeMeta.name} API Key`}
+                                        >
+                                          <Trash2 size={14} />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div className="tv-setting-block" style={{ marginTop: 10 }}>
+                                    <div className="tv-setting-label" style={{ fontSize: 12 }}>
+                                      Base URL
+                                    </div>
+                                    <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                                      <input
+                                        className="tv-input"
+                                        value={activeChannel.baseUrl}
+                                        onChange={(e) =>
+                                          updateProviderChannel(pid, { baseUrl: e.target.value })
+                                        }
+                                        placeholder={activeMeta.defaultBaseUrl}
+                                      />
+                                      <button
+                                        className="tv-btn active"
+                                        style={{ height: 32, padding: '0 10px', flexShrink: 0 }}
+                                        disabled={aiTesting}
+                                        onClick={() => handleTestProviderChannel(pid)}
+                                      >
+                                        {aiTesting ? '测中' : '测试连通'}
+                                      </button>
+                                      <button
+                                        className="tv-btn"
+                                        style={{ height: 32, padding: '0 10px', flexShrink: 0 }}
+                                        disabled={fetchingModelsProvider === pid}
+                                        onClick={() => handleFetchModelsForProvider(pid)}
+                                      >
+                                        {fetchingModelsProvider === pid ? '拉取中' : '拉取模型'}
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  <div className="tv-setting-row" style={{ marginTop: 10 }}>
+                                    <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                                      兼容协议（sub2api 选「自动」即可）
+                                    </span>
+                                    <div className="tv-seg-group">
+                                      {(
+                                        [
+                                          { id: 'auto', label: '自动' },
+                                          { id: 'openai-chat', label: 'Chat' },
+                                          { id: 'openai-responses', label: 'Responses' },
+                                          { id: 'anthropic', label: 'Claude' },
+                                        ] as Array<{ id: AIProtocol; label: string }>
+                                      ).map((p) => (
+                                        <button
+                                          key={p.id}
+                                          className={`tv-seg-btn ${
+                                            activeChannel.protocol === p.id ? 'active' : ''
+                                          }`}
+                                          onClick={() =>
+                                            updateProviderChannel(pid, { protocol: p.id })
+                                          }
+                                        >
+                                          {p.label}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+
+                                  {activeMeta.needsProxyHint && (
+                                    <div className="tv-setting-desc" style={{ marginTop: 6 }}>
+                                      提示：{activeMeta.needsProxyHint}
+                                    </div>
+                                  )}
+
+                                  {activeFetched.length > 0 && (
+                                    <div
+                                      className="tv-setting-desc"
+                                      style={{ marginTop: 4, color: '#26a69a' }}
+                                    >
+                                      ✓ 已拉取 {activeFetched.length} 个 {activeMeta.shortName} 可用模型，可在「② 各模块使用的 AI」直接点选
+                                    </div>
+                                  )}
+
+                                  {aiTestMsg && (
+                                    <div
+                                      className={`tv-probe-box ${aiTestMsg.ok ? '' : 'error'}`}
+                                      style={{ color: aiTestMsg.ok ? '#26a69a' : undefined }}
+                                    >
+                                      {aiTestMsg.ok ? '✓ ' : '✕ '}
+                                      {aiTestMsg.text}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()
+                          )}
+
+                          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                            <button
+                              className="tv-btn tv-btn-primary"
+                              style={{ height: 32 }}
+                              onClick={() => setAiStep('modules')}
+                            >
+                              下一步：设置各模块使用的 AI →
+                            </button>
+                          </div>
+                        </>
+                      )}
+
+                      {/* STEP 2: Assign Provider + Model for each AI Module */}
+                      {aiStep === 'modules' && (
+                        <>
+                          <div className="tv-pipeline-summary">
+                            <span>当前路由：</span>
+                            {MODULE_META_LIST.map((mod) => {
+                              const ep = resolveAIModuleEndpoint(settings, mod.id);
+                              return (
+                                <span key={mod.id} className="tv-pipeline-chip">
+                                  {mod.id === 'translator' ? '翻译' : mod.id}: {ep.providerShortName}
+                                </span>
+                              );
+                            })}
+                          </div>
+
+                          <div className="tv-tier-config-grid" style={{ marginTop: 0 }}>
+                            {MODULE_META_LIST.map((mod) => {
+                              const ep = resolveAIModuleEndpoint(settings, mod.id);
+                              const isFocused = activeModuleSlot === mod.id;
+                              const st = slotTestStatus[mod.id];
+                              const keyField = AI_PROVIDER_SECRET_MAP[ep.provider];
+                              const hasKey =
+                                isProviderKeyConfigured(
+                                  ep.provider,
+                                  secretStatus,
+                                  settings.aiProvider
+                                ) || Boolean(drafts[keyField]?.trim());
+                              const modModels =
+                                fetchedModelsByProvider[ep.provider] &&
+                                fetchedModelsByProvider[ep.provider]!.length > 0
+                                  ? fetchedModelsByProvider[ep.provider]!
+                                  : AI_PROVIDER_PRESETS[ep.provider].models;
+
+                              return (
+                                <div
+                                  key={mod.id}
+                                  className={`tv-tier-slot ${mod.isTranslator ? 'translator' : ''} ${
+                                    isFocused ? 'focused' : ''
+                                  }`}
+                                  onClick={() => setActiveModuleSlot(mod.id)}
+                                >
+                                  <div
+                                    className="tv-tier-slot-head"
+                                    style={{ justifyContent: 'space-between' }}
+                                  >
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: 7,
+                                        flexWrap: 'wrap',
+                                      }}
+                                    >
+                                      <span
+                                        className={`tv-tier-slot-badge ${
+                                          mod.isTranslator ? 'translator' : ''
+                                        }`}
+                                      >
+                                        {mod.badge}
+                                      </span>
+                                      <span className="tv-tier-slot-desc">{mod.desc}</span>
+                                    </div>
+
+                                    <select
+                                      className="tv-slot-provider-select"
+                                      value={ep.provider}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onChange={(e) => {
+                                        const nextPid = e.target.value as AIProviderPreset;
+                                        updateModuleSlot(mod.id, { provider: nextPid });
+                                        setSlotTestStatus((prev) => {
+                                          const next = { ...prev };
+                                          delete next[mod.id];
+                                          return next;
+                                        });
+                                      }}
+                                    >
+                                      {AI_PROVIDER_IDS.map((pid) => {
+                                        const ok = isProviderKeyConfigured(
+                                          pid,
+                                          secretStatus,
+                                          settings.aiProvider
+                                        );
+                                        return (
+                                          <option key={pid} value={pid}>
+                                            {AI_PROVIDER_PRESETS[pid].name}
+                                            {pid === 'custom' ? '' : ok ? ' ✓' : ' (未配Key)'}
+                                          </option>
+                                        );
+                                      })}
+                                    </select>
+                                  </div>
+
+                                  <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                                    <input
+                                      className="tv-input"
+                                      style={{ height: 30 }}
+                                      value={ep.model}
+                                      onFocus={() => setActiveModuleSlot(mod.id)}
+                                      onChange={(e) =>
+                                        updateModuleSlot(mod.id, { model: e.target.value })
+                                      }
+                                      placeholder={`输入 ${ep.providerShortName} 模型名...`}
+                                    />
+                                    <button
+                                      className="tv-btn active"
+                                      style={{ height: 30, padding: '0 10px', fontSize: 11.5 }}
+                                      disabled={Boolean(st?.testing) || !ep.model.trim()}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleTestModuleSlot(mod.id);
+                                      }}
+                                    >
+                                      {st?.testing ? '测中' : '测试'}
+                                    </button>
+                                  </div>
+
+                                  {!hasKey && (
+                                    <div className="tv-slot-warn-row">
+                                      <span>⚠ {ep.providerName} 尚未保存 API Key</span>
+                                      <button
+                                        className="tv-slot-link-btn"
                                         onClick={(e) => {
                                           e.stopPropagation();
-                                          updateModuleSlot(mod.id, { model: m });
+                                          setEditingProvider(ep.provider);
+                                          setAiStep('providers');
+                                          setAiTestMsg(null);
                                         }}
                                       >
-                                        {m}
+                                        返回第一步配置 Key
                                       </button>
-                                    ))}
-                                  </div>
-                                )}
+                                    </div>
+                                  )}
+
+                                  {st?.text && (
+                                    <div
+                                      style={{
+                                        marginTop: 4,
+                                        fontSize: 11,
+                                        color: st.ok ? '#26a69a' : '#ef5350',
+                                        wordBreak: 'break-word',
+                                      }}
+                                    >
+                                      {st.text}
+                                    </div>
+                                  )}
+
+                                  {isFocused && (
+                                    <div className="tv-preset-row" style={{ marginTop: 6 }}>
+                                      <span
+                                        style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}
+                                      >
+                                        {ep.providerShortName} 快捷模型：
+                                      </span>
+                                      {modModels.slice(0, 10).map((m) => (
+                                        <button
+                                          key={m}
+                                          className={`tv-preset-chip ${
+                                            ep.model === m ? 'active' : ''
+                                          }`}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            updateModuleSlot(mod.id, { model: m });
+                                          }}
+                                        >
+                                          {m}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          <div className="tv-setting-row">
+                            <div>
+                              <div className="tv-setting-label">默认使用英语进行推理</div>
+                              <div className="tv-setting-desc">
+                                以华尔街英文金融语境执行 K 线与财报推理，提升美股与加密准确度
                               </div>
-                            );
-                          })}
-                        </div>
-                      </div>
+                            </div>
+                            <button
+                              role="switch"
+                              aria-checked={settings.aiReasoningInEnglish}
+                              className={`tv-switch ${settings.aiReasoningInEnglish ? 'on' : ''}`}
+                              onClick={() =>
+                                onUpdate({
+                                  aiReasoningInEnglish: !settings.aiReasoningInEnglish,
+                                })
+                              }
+                            >
+                              <span className="tv-switch-thumb" />
+                            </button>
+                          </div>
+
+                          <div className="tv-setting-row">
+                            <div>
+                              <div className="tv-setting-label">启用独立翻译 AI 转为中文</div>
+                              <div className="tv-setting-desc">
+                                英文推理完成后自动交给上方「翻译模型」输出专业中文
+                              </div>
+                            </div>
+                            <button
+                              role="switch"
+                              aria-checked={settings.aiTranslateToZh}
+                              className={`tv-switch ${settings.aiTranslateToZh ? 'on' : ''}`}
+                              onClick={() =>
+                                onUpdate({ aiTranslateToZh: !settings.aiTranslateToZh })
+                              }
+                            >
+                              <span className="tv-switch-thumb" />
+                            </button>
+                          </div>
+
+                          <div className="tv-setting-row">
+                            <div>
+                              <div className="tv-setting-label">新抓取目标新闻自动 L1 极速评分</div>
+                              <div className="tv-setting-desc">
+                                后台监控抓到新消息时自动用 L1 评分，并可自动推送到 Webhook
+                              </div>
+                            </div>
+                            <button
+                              role="switch"
+                              aria-checked={settings.aiAutoAnalyzeNews}
+                              className={`tv-switch ${settings.aiAutoAnalyzeNews ? 'on' : ''}`}
+                              onClick={() =>
+                                onUpdate({ aiAutoAnalyzeNews: !settings.aiAutoAnalyzeNews })
+                              }
+                            >
+                              <span className="tv-switch-thumb" />
+                            </button>
+                          </div>
+
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <button
+                              className="tv-btn"
+                              style={{ height: 30 }}
+                              onClick={() => setAiStep('providers')}
+                            >
+                              ← 返回配置服务商 Key
+                            </button>
+                            <button
+                              className="tv-btn active"
+                              style={{ height: 30 }}
+                              onClick={() => setTab('webhook')}
+                            >
+                              配置信号 Webhook 推送 →
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </>
                   );
                 })()}
+              </div>
+            )}
 
+            {tab === 'webhook' && (
+              <div className="tv-settings-section">
                 <div className="tv-setting-row">
                   <div>
-                    <div className="tv-setting-label">默认使用英语进行推理</div>
+                    <div className="tv-setting-label">启用 Webhook 自动信号推送</div>
                     <div className="tv-setting-desc">
-                      以华尔街英文金融语境执行 K 线与财报推理，显著提升美股与加密分析准确度
+                      当 AI 抓到高影响目标新闻信号、Jev 突发告警或价格预警触发时，自动推送到你的飞书 / 钉钉 / 企业微信 / Discord / Telegram / Bark / 自建服务
                     </div>
                   </div>
                   <button
                     role="switch"
-                    aria-checked={settings.aiReasoningInEnglish}
-                    className={`tv-switch ${settings.aiReasoningInEnglish ? 'on' : ''}`}
+                    aria-checked={settings.webhookEnabled}
+                    className={`tv-switch ${settings.webhookEnabled ? 'on' : ''}`}
+                    onClick={() => onUpdate({ webhookEnabled: !settings.webhookEnabled })}
+                  >
+                    <span className="tv-switch-thumb" />
+                  </button>
+                </div>
+
+                <div className="tv-setting-block">
+                  <div className="tv-setting-label">
+                    Webhook 接收地址（按 Google 账号加密保存）
+                    {secretStatus.webhookUrl?.configured && (
+                      <span className="tv-server-key-badge">
+                        ✓ 已保存 ({secretStatus.webhookUrl.masked})
+                      </span>
+                    )}
+                  </div>
+                  <div className="tv-setting-desc">
+                    支持直接粘贴飞书、钉钉、企业微信、Discord、Bark 或 Telegram (`https://api.telegram.org/botTOKEN/sendMessage?chat_id=ID`) 地址
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                    <input
+                      className="tv-input"
+                      type="password"
+                      value={drafts.webhookUrl}
+                      onChange={(e) => setDrafts((p) => ({ ...p, webhookUrl: e.target.value }))}
+                      placeholder={
+                        secretStatus.webhookUrl?.configured
+                          ? '已加密保存（输入新 Webhook URL 点保存可覆盖）'
+                          : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'
+                      }
+                    />
+                    <button
+                      className="tv-btn tv-btn-primary"
+                      style={{ height: 32, padding: '0 12px' }}
+                      disabled={!drafts.webhookUrl.trim() || savingField === 'webhookUrl'}
+                      onClick={() => commitSecret('webhookUrl')}
+                    >
+                      保存
+                    </button>
+                    {secretStatus.webhookUrl?.configured && (
+                      <button
+                        className="tv-btn tv-btn-icon"
+                        style={{ height: 32, width: 32 }}
+                        onClick={() => clearSecret('webhookUrl')}
+                        title="清除已保存 Webhook URL"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                    <button
+                      className="tv-btn active"
+                      style={{ height: 32, padding: '0 10px', flexShrink: 0 }}
+                      disabled={webhookTesting}
+                      onClick={handleTestWebhook}
+                    >
+                      {webhookTesting ? '发送中' : '测试推送'}
+                    </button>
+                  </div>
+                  {webhookTestMsg && (
+                    <div
+                      className={`tv-probe-box ${webhookTestMsg.ok ? '' : 'error'}`}
+                      style={{ color: webhookTestMsg.ok ? '#26a69a' : undefined }}
+                    >
+                      {webhookTestMsg.ok ? '✓ ' : '✕ '}
+                      {webhookTestMsg.text}
+                    </div>
+                  )}
+                </div>
+
+                <div className="tv-setting-row">
+                  <div>
+                    <div className="tv-setting-label">消息推送格式</div>
+                    <div className="tv-setting-desc">
+                      默认根据 URL 自动识别平台卡片格式，也可手动指定
+                    </div>
+                  </div>
+                  <select
+                    className="tv-slot-provider-select"
+                    style={{ height: 30, minWidth: 168 }}
+                    value={settings.webhookFormat}
+                    onChange={(e) =>
+                      onUpdate({ webhookFormat: e.target.value as WebhookFormat })
+                    }
+                  >
+                    {(Object.keys(WEBHOOK_FORMAT_LABELS) as WebhookFormat[]).map((fmt) => (
+                      <option key={fmt} value={fmt}>
+                        {WEBHOOK_FORMAT_LABELS[fmt]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="tv-setting-row">
+                  <div>
+                    <div className="tv-setting-label">AI / Jev 最低推送影响分</div>
+                    <div className="tv-setting-desc">
+                      仅当事件影响分达到该阈值及以上时自动触发推送（防止噪音刷屏）
+                    </div>
+                  </div>
+                  <div className="tv-seg-group">
+                    {[5, 6, 7, 8, 9].map((score) => (
+                      <button
+                        key={score}
+                        className={`tv-seg-btn ${
+                          settings.webhookMinImpact === score ? 'active' : ''
+                        }`}
+                        onClick={() => onUpdate({ webhookMinImpact: score })}
+                      >
+                        ≥{score}分
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="tv-setting-row">
+                  <div>
+                    <div className="tv-setting-label">信号方向过滤</div>
+                    <div className="tv-setting-desc">
+                      选择仅推送明确利好/利空方向信号，或推送全部高影响事件
+                    </div>
+                  </div>
+                  <div className="tv-seg-group">
+                    <button
+                      className={`tv-seg-btn ${
+                        settings.webhookSentimentFilter === 'directional' ? 'active' : ''
+                      }`}
+                      onClick={() => onUpdate({ webhookSentimentFilter: 'directional' })}
+                    >
+                      仅利好/利空
+                    </button>
+                    <button
+                      className={`tv-seg-btn ${
+                        settings.webhookSentimentFilter === 'all' ? 'active' : ''
+                      }`}
+                      onClick={() => onUpdate({ webhookSentimentFilter: 'all' })}
+                    >
+                      含中性重大事件
+                    </button>
+                  </div>
+                </div>
+
+                <div className="tv-setting-row">
+                  <div>
+                    <div className="tv-setting-label">AI 自动新闻评分信号推送</div>
+                    <div className="tv-setting-desc">
+                      新闻雷达抓取新消息并由 L1 AI 评分达标后自动推送
+                      {!settings.aiAutoAnalyzeNews && (
+                        <button
+                          className="tv-slot-link-btn"
+                          style={{ marginLeft: 8 }}
+                          onClick={() => onUpdate({ aiAutoAnalyzeNews: true })}
+                        >
+                          一键开启 L1 自动评分
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    role="switch"
+                    aria-checked={settings.webhookPushOnAINews}
+                    className={`tv-switch ${settings.webhookPushOnAINews ? 'on' : ''}`}
                     onClick={() =>
-                      onUpdate({ aiReasoningInEnglish: !settings.aiReasoningInEnglish })
+                      onUpdate({ webhookPushOnAINews: !settings.webhookPushOnAINews })
                     }
                   >
                     <span className="tv-switch-thumb" />
@@ -1307,16 +1695,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="tv-setting-row">
                   <div>
-                    <div className="tv-setting-label">启用独立翻译 AI 转为中文</div>
+                    <div className="tv-setting-label">Jev 毫秒突发信号推送</div>
                     <div className="tv-setting-desc">
-                      英文推理完成后自动交给「翻译模型」独立服务商输出专业中文，同时保留英文原版可折叠核对
+                      Jev 初筛发现高影响突发消息时立即推送
                     </div>
                   </div>
                   <button
                     role="switch"
-                    aria-checked={settings.aiTranslateToZh}
-                    className={`tv-switch ${settings.aiTranslateToZh ? 'on' : ''}`}
-                    onClick={() => onUpdate({ aiTranslateToZh: !settings.aiTranslateToZh })}
+                    aria-checked={settings.webhookPushOnJevSignal}
+                    className={`tv-switch ${settings.webhookPushOnJevSignal ? 'on' : ''}`}
+                    onClick={() =>
+                      onUpdate({ webhookPushOnJevSignal: !settings.webhookPushOnJevSignal })
+                    }
                   >
                     <span className="tv-switch-thumb" />
                   </button>
@@ -1324,16 +1714,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="tv-setting-row">
                   <div>
-                    <div className="tv-setting-label">新抓取目标新闻自动 L1 极速评分</div>
+                    <div className="tv-setting-label">K 线价格预警触发推送</div>
                     <div className="tv-setting-desc">
-                      后台监控发现突发新闻时自动用 L1 极速模块英文评估并交由翻译模块输出摘要
+                      在图表上右键设置的突破/跌破价格预警触达时同步推送
                     </div>
                   </div>
                   <button
                     role="switch"
-                    aria-checked={settings.aiAutoAnalyzeNews}
-                    className={`tv-switch ${settings.aiAutoAnalyzeNews ? 'on' : ''}`}
-                    onClick={() => onUpdate({ aiAutoAnalyzeNews: !settings.aiAutoAnalyzeNews })}
+                    aria-checked={settings.webhookPushOnPriceAlert}
+                    className={`tv-switch ${settings.webhookPushOnPriceAlert ? 'on' : ''}`}
+                    onClick={() =>
+                      onUpdate({ webhookPushOnPriceAlert: !settings.webhookPushOnPriceAlert })
+                    }
                   >
                     <span className="tv-switch-thumb" />
                   </button>

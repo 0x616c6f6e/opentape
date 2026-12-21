@@ -1466,6 +1466,251 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
       return true;
     }
 
+    // Webhook signal push & test (Feishu / DingTalk / WeCom / Discord / Telegram / Bark / Generic JSON)
+    if (
+      (parsed.pathname === '/api/webhook/send' || parsed.pathname === '/api/webhook/test') &&
+      req.method === 'POST'
+    ) {
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const webhookUrl = String(body.webhookUrl || vault.secrets.webhookUrl || '').trim();
+      const formatPref = String(body.format || vault.preferences.webhookFormat || 'auto').trim();
+
+      if (!webhookUrl) {
+        sendJson(400, { error: '请先在「设置 → 信号推送」中保存 Webhook URL' });
+        return true;
+      }
+
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(webhookUrl);
+        if (!/^https?:$/i.test(parsedUrl.protocol)) {
+          throw new Error('仅支持 http:// 或 https:// 地址');
+        }
+      } catch (err) {
+        sendJson(400, {
+          error: `Webhook URL 格式无效：${err instanceof Error ? err.message : '请检查地址'}`,
+        });
+        return true;
+      }
+
+      const isTest = parsed.pathname === '/api/webhook/test';
+      const signal = isTest
+        ? {
+            type: 'ai_news',
+            symbol: 'NVDA',
+            market: 'us',
+            sentiment: 'bullish',
+            impactScore: 8,
+            novelty: '测试信号',
+            title: 'OpenTape Webhook 信号推送连通测试',
+            summary: '这是一条来自 OpenTape AI 监控引擎的测试信号，说明你的 Webhook 通道已就绪。',
+            reason: '后续当 AI 自动评分或价格预警触发时，将自动按此格式实时推送。',
+            source: 'OpenTape',
+            tier: 'L1',
+            model: 'Webhook Self-Test',
+            url: resolvePublicOrigin(req),
+          }
+        : body.signal || {};
+
+      const detectFormat = (urlStr, pref) => {
+        if (pref && pref !== 'auto') return pref;
+        const lower = urlStr.toLowerCase();
+        if (lower.includes('open.feishu.cn') || lower.includes('open.larksuite.com')) return 'feishu';
+        if (lower.includes('oapi.dingtalk.com')) return 'dingtalk';
+        if (lower.includes('qyapi.weixin.qq.com')) return 'wecom';
+        if (lower.includes('discord.com/api/webhooks') || lower.includes('discordapp.com/api/webhooks')) return 'discord';
+        if (lower.includes('api.telegram.org')) return 'telegram';
+        if (lower.includes('api.day.app')) return 'bark';
+        return 'generic';
+      };
+
+      const resolvedFormat = detectFormat(webhookUrl, formatPref);
+      const sentLabel =
+        signal.sentiment === 'bullish'
+          ? '🟢 利好'
+          : signal.sentiment === 'bearish'
+          ? '🔴 利空'
+          : '🔵 中性/事件';
+      const typeLabel =
+        signal.type === 'price_alert'
+          ? '价格预警'
+          : signal.type === 'jev_news'
+          ? 'Jev 突发信号'
+          : 'AI 信号';
+      const scoreText =
+        typeof signal.impactScore === 'number' ? `影响 ${signal.impactScore}/10` : '';
+      const headerTitle = `[OpenTape ${typeLabel}] ${signal.symbol || 'MARKET'} · ${sentLabel}${
+        scoreText ? ` · ${scoreText}` : ''
+      }`;
+      const detailLines = [
+        signal.title ? `标题：${signal.title}` : '',
+        signal.summary ? `摘要：${signal.summary}` : '',
+        signal.reason ? `逻辑：${signal.reason}` : '',
+        signal.model ? `模型：${signal.tier ? `${signal.tier} · ` : ''}${signal.model}` : '',
+        signal.source ? `来源：${signal.source}` : '',
+        signal.url ? `链接：${signal.url}` : '',
+      ].filter(Boolean);
+      const plainBody = detailLines.join('\n');
+
+      let targetUrl = webhookUrl;
+      let payload;
+
+      if (resolvedFormat === 'feishu') {
+        const template =
+          signal.sentiment === 'bullish'
+            ? 'green'
+            : signal.sentiment === 'bearish'
+            ? 'red'
+            : 'blue';
+        payload = {
+          msg_type: 'interactive',
+          card: {
+            header: {
+              template,
+              title: { tag: 'plain_text', content: headerTitle },
+            },
+            elements: [
+              {
+                tag: 'markdown',
+                content: detailLines
+                  .filter((l) => !l.startsWith('链接：'))
+                  .map((l) => `- **${l.slice(0, l.indexOf('：') + 1)}**${l.slice(l.indexOf('：') + 1)}`)
+                  .join('\n'),
+              },
+              ...(signal.url
+                ? [
+                    {
+                      tag: 'action',
+                      actions: [
+                        {
+                          tag: 'button',
+                          text: { tag: 'plain_text', content: '查看原文 / 打开终端' },
+                          type: 'primary',
+                          url: signal.url,
+                        },
+                      ],
+                    },
+                  ]
+                : []),
+            ],
+          },
+        };
+      } else if (resolvedFormat === 'dingtalk') {
+        payload = {
+          msgtype: 'markdown',
+          markdown: {
+            title: headerTitle,
+            text: `### ${headerTitle}\n\n${detailLines.map((l) => `- ${l}`).join('\n')}`,
+          },
+        };
+      } else if (resolvedFormat === 'wecom') {
+        const colorTag =
+          signal.sentiment === 'bullish'
+            ? 'info'
+            : signal.sentiment === 'bearish'
+            ? 'warning'
+            : 'comment';
+        payload = {
+          msgtype: 'markdown',
+          markdown: {
+            content: `**<font color="${colorTag}">${headerTitle}</font>**\n${detailLines
+              .map((l) => `> ${l}`)
+              .join('\n')}`,
+          },
+        };
+      } else if (resolvedFormat === 'discord') {
+        const embedColor =
+          signal.sentiment === 'bullish'
+            ? 0x26a69a
+            : signal.sentiment === 'bearish'
+            ? 0xef5350
+            : 0x2962ff;
+        payload = {
+          username: 'OpenTape Signal Bot',
+          embeds: [
+            {
+              title: headerTitle,
+              description: [signal.title, signal.summary, signal.reason].filter(Boolean).join('\n\n'),
+              url: signal.url || undefined,
+              color: embedColor,
+              fields: [
+                ...(signal.symbol ? [{ name: '标的', value: String(signal.symbol), inline: true }] : []),
+                ...(scoreText ? [{ name: '评分', value: scoreText, inline: true }] : []),
+                ...(signal.model ? [{ name: '引擎', value: `${signal.tier ? `${signal.tier} · ` : ''}${signal.model}`, inline: true }] : []),
+              ],
+              timestamp: new Date().toISOString(),
+            },
+          ],
+        };
+      } else if (resolvedFormat === 'telegram') {
+        const chatId = parsedUrl.searchParams.get('chat_id') || '';
+        const cleanBase = `${parsedUrl.origin}${parsedUrl.pathname}`;
+        targetUrl = cleanBase;
+        payload = {
+          ...(chatId ? { chat_id: chatId } : {}),
+          text: `${headerTitle}\n\n${plainBody}`,
+          disable_web_page_preview: false,
+        };
+      } else if (resolvedFormat === 'bark') {
+        payload = {
+          title: headerTitle,
+          body: plainBody,
+          group: 'OpenTape',
+          ...(signal.url ? { url: signal.url } : {}),
+        };
+      } else {
+        payload = {
+          event: isTest ? 'webhook.test' : 'signal.triggered',
+          app: 'OpenTape',
+          timestamp: new Date().toISOString(),
+          title: headerTitle,
+          text: plainBody,
+          signal,
+        };
+      }
+
+      const t0 = Date.now();
+      const upstream = await safePostJson(
+        targetUrl,
+        payload,
+        {},
+        { proxyCfg: userProxy, timeoutMs: 12000 }
+      );
+      const ms = Date.now() - t0;
+
+      // Also check Feishu / DingTalk / WeCom / Telegram logical error codes inside HTTP 200 JSON
+      let respJson = null;
+      try {
+        respJson = JSON.parse(upstream.text || '{}');
+      } catch {
+        // non-JSON ok
+      }
+
+      const logicalErr =
+        (respJson && typeof respJson.code === 'number' && respJson.code !== 0 && respJson.code !== 200
+          ? respJson.msg || respJson.message || `code ${respJson.code}`
+          : null) ||
+        (respJson && typeof respJson.errcode === 'number' && respJson.errcode !== 0
+          ? respJson.errmsg || `errcode ${respJson.errcode}`
+          : null) ||
+        (respJson && respJson.ok === false
+          ? respJson.description || 'Webhook rejected'
+          : null);
+
+      if (upstream.status < 200 || upstream.status >= 300 || logicalErr) {
+        sendJson(upstream.status >= 400 ? upstream.status : 502, {
+          error: `Webhook 推送失败 (${resolvedFormat} / HTTP ${upstream.status}): ${
+            logicalErr || upstream.text.slice(0, 220)
+          }`,
+        });
+        return true;
+      }
+
+      sendJson(200, { ok: true, format: resolvedFormat, ms });
+      return true;
+    }
+
     // Proactive target news collection — strictly uses THIS user's encrypted Finnhub key & proxy
     if (parsed.pathname === '/api/news/collect' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);

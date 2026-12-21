@@ -6,6 +6,16 @@ export type AIProviderPreset = 'openai' | 'sub2api' | 'gemini' | 'deepseek' | 'c
 export type AIProtocol = 'auto' | 'openai-chat' | 'openai-responses' | 'anthropic';
 export type AITier = 'L1' | 'L2' | 'L3' | 'L4';
 export type AIModuleId = AITier | 'translator';
+export type WebhookFormat =
+  | 'auto'
+  | 'feishu'
+  | 'dingtalk'
+  | 'wecom'
+  | 'discord'
+  | 'telegram'
+  | 'bark'
+  | 'generic';
+export type WebhookSentimentFilter = 'directional' | 'all';
 
 export type AIProviderSecretField =
   | 'aiKeyOpenai'
@@ -253,6 +263,14 @@ export interface AppSettings {
   jevModel: string;
   jevAutoScreenNews: boolean;
   jevHighImpactOnlyAlert: boolean;
+  // Webhook Signal Push config (URL stored encrypted in server vault, never localStorage)
+  webhookEnabled: boolean;
+  webhookFormat: WebhookFormat;
+  webhookMinImpact: number; // 1-10
+  webhookSentimentFilter: WebhookSentimentFilter;
+  webhookPushOnAINews: boolean;
+  webhookPushOnJevSignal: boolean;
+  webhookPushOnPriceAlert: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -284,6 +302,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   jevModel: 'jev-latest',
   jevAutoScreenNews: true,
   jevHighImpactOnlyAlert: false,
+  webhookEnabled: false,
+  webhookFormat: 'auto',
+  webhookMinImpact: 7,
+  webhookSentimentFilter: 'directional',
+  webhookPushOnAINews: true,
+  webhookPushOnJevSignal: true,
+  webhookPushOnPriceAlert: true,
 };
 
 export interface ResolvedAIModuleEndpoint {

@@ -7,6 +7,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Send,
   SlidersHorizontal,
   Sparkles,
   Volume2,
@@ -32,8 +33,10 @@ interface NewsMonitorPanelProps {
   aiInsights: Record<string, AINewsInsight>;
   analyzingIds: Record<string, boolean>;
   aiConfigured: boolean;
+  webhookConfigured?: boolean;
   jevScores: Record<string, JevNewsScore>;
   jevConfigured: boolean;
+  jevScanning?: boolean;
   jevScreening: boolean;
   sources: string[];
   lastFetchedAt: number | null;
@@ -42,6 +45,7 @@ interface NewsMonitorPanelProps {
   onUpdateConfig: (patch: Partial<NewsMonitorConfig>) => void;
   onCollectNow: () => void;
   onAnalyzeNews: (article: NewsArticle) => void;
+  onPushNewsWebhook?: (article: NewsArticle, insight: AINewsInsight) => void;
   onBatchAnalyzeTop: (items: NewsArticle[]) => void;
   onJevScreenBatch: (items: NewsArticle[]) => void;
   onSelectSymbol: (symbol: string, market: MarketType) => void;
@@ -71,6 +75,7 @@ export const NewsMonitorPanel: React.FC<NewsMonitorPanelProps> = ({
   aiInsights,
   analyzingIds,
   aiConfigured,
+  webhookConfigured,
   jevScores,
   jevConfigured,
   jevScreening,
@@ -81,6 +86,7 @@ export const NewsMonitorPanel: React.FC<NewsMonitorPanelProps> = ({
   onUpdateConfig,
   onCollectNow,
   onAnalyzeNews,
+  onPushNewsWebhook,
   onBatchAnalyzeTop,
   onJevScreenBatch,
   onSelectSymbol,
@@ -509,17 +515,33 @@ export const NewsMonitorPanel: React.FC<NewsMonitorPanelProps> = ({
                   {aiInsights[item.id].reason && (
                     <div className="tv-news-ai-reason">{aiInsights[item.id].reason}</div>
                   )}
-                  <div className="tv-news-ai-trace">
-                    {aiInsights[item.id].provider
-                      ? `${aiInsights[item.id].provider}·${aiInsights[item.id].model}`
-                      : aiInsights[item.id].model}
-                    {aiInsights[item.id].translatorModel
-                      ? ` → 译 ${
-                          aiInsights[item.id].translatorProvider
-                            ? `${aiInsights[item.id].translatorProvider}·`
-                            : ''
-                        }${aiInsights[item.id].translatorModel}`
-                      : ''}
+                  <div className="tv-news-ai-foot">
+                    <div className="tv-news-ai-trace">
+                      {aiInsights[item.id].provider
+                        ? `${aiInsights[item.id].provider}·${aiInsights[item.id].model}`
+                        : aiInsights[item.id].model}
+                      {aiInsights[item.id].translatorModel
+                        ? ` → 译 ${
+                            aiInsights[item.id].translatorProvider
+                              ? `${aiInsights[item.id].translatorProvider}·`
+                              : ''
+                          }${aiInsights[item.id].translatorModel}`
+                        : ''}
+                    </div>
+                    {onPushNewsWebhook && (
+                      <button
+                        className="tv-news-wh-btn"
+                        onClick={() => onPushNewsWebhook(item, aiInsights[item.id])}
+                        title={
+                          webhookConfigured
+                            ? '立即推送此 AI 信号到 Webhook'
+                            : '点击前往配置 Webhook 推送地址'
+                        }
+                      >
+                        <Send size={10} />
+                        <span>推送</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

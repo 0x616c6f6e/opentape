@@ -21,7 +21,8 @@ export type SecretFieldName =
   | 'aiKeyDeepseek'
   | 'aiKeyCustom'
   | 'jevApiKey'
-  | 'proxyUrl';
+  | 'proxyUrl'
+  | 'webhookUrl';
 
 export interface UserVaultSecretStatus {
   finnhubKey: SecretFieldStatus;
@@ -33,6 +34,7 @@ export interface UserVaultSecretStatus {
   aiKeyCustom: SecretFieldStatus;
   jevApiKey: SecretFieldStatus;
   proxyUrl: SecretFieldStatus;
+  webhookUrl: SecretFieldStatus;
 }
 
 export interface PublicUserVault {
@@ -61,6 +63,7 @@ export const EMPTY_SECRET_STATUS: UserVaultSecretStatus = {
   aiKeyCustom: { configured: false, masked: '' },
   jevApiKey: { configured: false, masked: '' },
   proxyUrl: { configured: false, masked: '' },
+  webhookUrl: { configured: false, masked: '' },
 };
 
 export async function fetchAuthStatus(): Promise<AuthStatus> {

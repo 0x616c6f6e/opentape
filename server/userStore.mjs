@@ -90,6 +90,7 @@ const SECRET_FIELDS = [
   'aiKeyCustom',
   'jevApiKey',
   'proxyUrl',
+  'webhookUrl',
 ];
 
 export const AI_PROVIDER_SECRET_FIELD = {
@@ -143,6 +144,7 @@ function defaultVaultRecord(user) {
       aiKeyCustom: '',
       jevApiKey: '',
       proxyUrl: '',
+      webhookUrl: '',
     },
     preferences: {
       theme: 'dark',
@@ -173,6 +175,13 @@ function defaultVaultRecord(user) {
       jevModel: 'jev-latest',
       jevAutoScreenNews: true,
       jevHighImpactOnlyAlert: false,
+      webhookEnabled: false,
+      webhookFormat: 'auto',
+      webhookMinImpact: 7,
+      webhookSentimentFilter: 'directional',
+      webhookPushOnAINews: true,
+      webhookPushOnJevSignal: true,
+      webhookPushOnPriceAlert: true,
     },
     newsConfig: null,
   };
@@ -419,8 +428,27 @@ export function toPublicVault(vault) {
         configured: Boolean(s.proxyUrl),
         masked: maskProxyUrl(s.proxyUrl),
       },
+      webhookUrl: {
+        configured: Boolean(s.webhookUrl),
+        masked: maskWebhookUrl(s.webhookUrl),
+      },
     },
   };
+}
+
+export function maskWebhookUrl(url) {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    const segs = u.pathname.split('/').filter(Boolean);
+    const tail = segs.length > 0 ? segs[segs.length - 1] : '';
+    const maskedTail =
+      tail.length > 8 ? `${tail.slice(0, 4)}••••${tail.slice(-4)}` : '••••';
+    return `${u.origin}/${segs.slice(0, -1).join('/')}${segs.length > 1 ? '/' : ''}${maskedTail}`;
+  } catch {
+    return maskSecret(s);
+  }
 }
 
 export function getUserProxyConfig(vault) {

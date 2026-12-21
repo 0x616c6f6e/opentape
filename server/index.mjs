@@ -3,6 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleApiRequest } from './marketApi.mjs';
+import { checkVaultStorageWritable } from './userStore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, '../dist');
@@ -75,5 +76,11 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`[ChartPulse] Production server listening on http://${HOST}:${PORT}`);
+  const storage = checkVaultStorageWritable();
+  console.log(`[OpenTape] Production server listening on http://${HOST}:${PORT}`);
+  if (storage.ok) {
+    console.log(`[OpenTape] Encrypted user vault writable: ${storage.dir}`);
+  } else {
+    console.error(`[OpenTape] WARNING: Vault directory NOT writable (${storage.dir}): ${storage.error}`);
+  }
 });

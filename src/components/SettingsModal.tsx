@@ -93,6 +93,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   });
   const [savingField, setSavingField] = useState<SecretFieldName | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -103,6 +104,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setFetchedModels([]);
       setJevTestMsg(null);
       setSavedNotice(null);
+      setSaveError(null);
       setDrafts({ finnhubKey: '', aiApiKey: '', jevApiKey: '', proxyUrl: '' });
     }
   }, [open, initialTab]);
@@ -123,10 +125,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (!val) return;
     setSavingField(field);
     setSavedNotice(null);
+    setSaveError(null);
     try {
       await onSaveSecret(field, val);
       setDrafts((prev) => ({ ...prev, [field]: '' }));
       setSavedNotice('已使用 AES-256-GCM 加密保存至你的 Google 账号');
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : '保存密钥失败，请检查服务端数据目录权限');
     } finally {
       setSavingField(null);
     }
@@ -135,12 +140,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const clearSecret = async (field: SecretFieldName) => {
     setSavingField(field);
     setSavedNotice(null);
+    setSaveError(null);
     try {
       await onDeleteSecret(field);
       setSavedNotice('已从你的账号密钥库移除');
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : '清除密钥失败');
     } finally {
       setSavingField(null);
     }
+  };
+
+  const handleDoneAndAutoSave = async () => {
+    const pendingEntries = (Object.entries(drafts) as Array<[SecretFieldName, string]>).filter(
+      ([, v]) => Boolean(v.trim())
+    );
+    if (pendingEntries.length === 0) {
+      onClose();
+      return;
+    }
+    setSaveError(null);
+    for (const [field, val] of pendingEntries) {
+      setSavingField(field);
+      try {
+        await onSaveSecret(field, val.trim());
+        setDrafts((prev) => ({ ...prev, [field]: '' }));
+      } catch (err) {
+        setSaveError(err instanceof Error ? err.message : '自动保存密钥失败');
+        setSavingField(null);
+        return;
+      }
+    }
+    setSavingField(null);
+    onClose();
   };
 
   const handleTestProxy = async () => {
@@ -278,6 +310,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </nav>
 
           <div className="tv-settings-content">
+            {saveError && (
+              <div className="tv-probe-box error" style={{ marginTop: 0, marginBottom: 12 }}>
+                ✕ {saveError}
+              </div>
+            )}
+
             {savedNotice && (
               <div
                 className="tv-probe-box"
@@ -1005,8 +1043,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <RotateCcw size={13} />
             <span>恢复偏好默认</span>
           </button>
-          <button className="tv-btn tv-btn-primary" onClick={onClose}>
-            完成
+          <button
+            className="tv-btn tv-btn-primary"
+            disabled={savingField !== null}
+            onClick={handleDoneAndAutoSave}
+          >
+            {savingField ? '保存中...' : '完成'}
           </button>
         </div>
       </div>

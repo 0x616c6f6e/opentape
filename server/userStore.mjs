@@ -143,19 +143,45 @@ export function loadUserVault(user) {
 }
 
 export function saveUserVault(user, nextVault) {
-  ensureUsersDir();
-  const file = userFilePath(user.sub);
-  const record = {
-    ...nextVault,
-    userId: user.sub,
-    email: user.email,
-    updatedAt: Math.floor(Date.now() / 1000),
-  };
-  const encrypted = encryptJson(record);
-  const tmpFile = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(encrypted), { mode: 0o600 });
-  fs.renameSync(tmpFile, file);
-  return record;
+  try {
+    ensureUsersDir();
+    const file = userFilePath(user.sub);
+    const record = {
+      ...nextVault,
+      userId: user.sub,
+      email: user.email,
+      updatedAt: Math.floor(Date.now() / 1000),
+    };
+    const encrypted = encryptJson(record);
+    const tmpFile = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(encrypted), { mode: 0o600 });
+    fs.renameSync(tmpFile, file);
+    return record;
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? err.code : '';
+    if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+      throw new Error(
+        `服务端数据目录无写入权限 (${USERS_DIR})，请检查 Docker 卷挂载权限或拉取最新镜像`
+      );
+    }
+    throw err;
+  }
+}
+
+export function checkVaultStorageWritable() {
+  try {
+    ensureUsersDir();
+    const probe = path.join(USERS_DIR, `.write-test-${process.pid}`);
+    fs.writeFileSync(probe, 'ok');
+    fs.unlinkSync(probe);
+    return { ok: true, dir: USERS_DIR };
+  } catch (err) {
+    return {
+      ok: false,
+      dir: USERS_DIR,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 export function updateUserVault(user, patch) {

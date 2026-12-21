@@ -20,7 +20,7 @@ import {
   ProxyTestResult,
   testProxyConnectivity,
 } from '../types/settings';
-import { testAIConnection } from '../services/aiAnalysisService';
+import { fetchAvailableAIModels, testAIConnection } from '../services/aiAnalysisService';
 import { testJevConnection } from '../services/jevService';
 import {
   GoogleUser,
@@ -75,6 +75,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [testError, setTestError] = useState<string | null>(null);
   const [aiTesting, setAiTesting] = useState(false);
   const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   const [jevTesting, setJevTesting] = useState(false);
   const [jevTestMsg, setJevTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -94,6 +96,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTestResult(null);
       setTestError(null);
       setAiTestMsg(null);
+      setFetchedModels([]);
       setJevTestMsg(null);
       setSavedNotice(null);
       setDrafts({ finnhubKey: '', aiApiKey: '', jevApiKey: '', proxyUrl: '' });
@@ -153,11 +156,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleSelectAIPreset = (presetId: AIProviderPreset) => {
     const meta = AI_PROVIDER_PRESETS[presetId];
     setAiTestMsg(null);
+    setFetchedModels([]);
     onUpdate({
       aiProvider: presetId,
       aiBaseUrl: meta.defaultBaseUrl,
       aiModel: meta.defaultModel,
     });
+  };
+
+  const handleFetchModels = async () => {
+    setFetchingModels(true);
+    setAiTestMsg(null);
+    try {
+      const list = await fetchAvailableAIModels({
+        aiBaseUrl: settings.aiBaseUrl,
+        aiApiKey: drafts.aiApiKey.trim(),
+      });
+      setFetchedModels(list.slice(0, 24));
+      if (list.length === 0) {
+        setAiTestMsg({ ok: false, text: '该接口未返回可用模型列表，请手动填写模型名' });
+      }
+    } catch (err) {
+      setAiTestMsg({ ok: false, text: err instanceof Error ? err.message : '拉取模型列表失败' });
+    } finally {
+      setFetchingModels(false);
+    }
   };
 
   const handleTestAI = async () => {
@@ -797,16 +820,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="tv-setting-block">
                   <div className="tv-setting-label">模型名称（Model）</div>
-                  <input
-                    className="tv-input"
-                    style={{ marginTop: 4 }}
-                    value={settings.aiModel}
-                    onChange={(e) => onUpdate({ aiModel: e.target.value })}
-                    placeholder="例如 deepseek-chat / gemini-2.5-flash / gpt-4o-mini"
-                  />
+                  <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                    <input
+                      className="tv-input"
+                      value={settings.aiModel}
+                      onChange={(e) => onUpdate({ aiModel: e.target.value })}
+                      placeholder="例如 deepseek-chat / gemini-3.5-flash-lite / gpt-4o-mini"
+                    />
+                    <button
+                      className="tv-btn active"
+                      style={{ height: 32, padding: '0 10px' }}
+                      disabled={fetchingModels}
+                      onClick={handleFetchModels}
+                      title="从当前 API 实时拉取你的 Key 可用的模型列表"
+                    >
+                      {fetchingModels ? '拉取中' : '拉取模型'}
+                    </button>
+                  </div>
                   <div className="tv-preset-row">
-                    <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>推荐模型：</span>
-                    {AI_PROVIDER_PRESETS[settings.aiProvider].models.map((m) => (
+                    <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                      {fetchedModels.length > 0 ? '实时可用模型：' : '推荐模型：'}
+                    </span>
+                    {(fetchedModels.length > 0
+                      ? fetchedModels
+                      : AI_PROVIDER_PRESETS[settings.aiProvider].models
+                    ).map((m) => (
                       <button
                         key={m}
                         className="tv-preset-chip"

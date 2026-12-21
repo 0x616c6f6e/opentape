@@ -28,8 +28,8 @@ export const AI_PROVIDER_PRESETS: Record<AIProviderPreset, AIProviderMeta> = {
     name: 'Google Gemini',
     tagline: '超长上下文 · 速度快 · 多新闻与长周期 K 线强',
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    defaultModel: 'gemini-2.5-flash',
-    models: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    defaultModel: 'gemini-3.5-flash-lite',
+    models: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-pro-preview'],
     needsProxyHint: '国内网络建议在「行情与代理」中开启本地 HTTP 代理',
   },
   openai: {

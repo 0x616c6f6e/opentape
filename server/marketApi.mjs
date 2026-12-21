@@ -1030,6 +1030,44 @@ export async function handleApiRequest(req, res) {
       return true;
     }
 
+    // Fetch live available models from configured OpenAI-compatible provider
+    if (parsed.pathname === '/api/ai/models' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const baseUrl = String(body.baseUrl || vault.preferences.aiBaseUrl || '')
+        .trim()
+        .replace(/\/+$/, '');
+      const apiKey = String(body.apiKey || vault.secrets.aiApiKey || '').trim();
+      if (!baseUrl) {
+        sendJson(400, { error: '请先填写 API Base URL' });
+        return true;
+      }
+
+      const endpoint = baseUrl.endsWith('/chat/completions')
+        ? baseUrl.replace(/\/chat\/completions$/, '/models')
+        : `${baseUrl}/models`;
+
+      const headers = { Accept: 'application/json' };
+      if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+
+      const text = await safeFetchText(endpoint, headers, {
+        retries: 0,
+        timeoutMs: 12000,
+        proxyCfg: userProxy,
+      });
+      const json = JSON.parse(text || '{}');
+      const rawList = Array.isArray(json?.data)
+        ? json.data
+        : Array.isArray(json?.models)
+        ? json.models
+        : [];
+      const models = rawList
+        .map((m) => String(m?.id || m?.name || '').replace(/^models\//, '').trim())
+        .filter(Boolean);
+      sendJson(200, { models: Array.from(new Set(models)) });
+      return true;
+    }
+
     // OpenAI-compatible AI completion proxy — strictly uses THIS user's encrypted AI key & proxy
     if (parsed.pathname === '/api/ai/chat' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);
@@ -1070,10 +1108,11 @@ export async function handleApiRequest(req, res) {
       }
 
       if (upstream.status < 200 || upstream.status >= 300) {
+        const errNode = Array.isArray(parsedResp) ? parsedResp[0] : parsedResp;
         const errMsg =
-          parsedResp?.error?.message ??
-          (typeof parsedResp?.message === 'string' ? parsedResp.message : undefined) ??
-          upstream.text.slice(0, 200) ??
+          errNode?.error?.message ??
+          (typeof errNode?.message === 'string' ? errNode.message : undefined) ??
+          upstream.text.slice(0, 300) ??
           `HTTP ${upstream.status}`;
         sendJson(upstream.status >= 400 ? upstream.status : 502, {
           error: `AI 接口错误 (${upstream.status}): ${errMsg}`,

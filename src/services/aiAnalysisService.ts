@@ -66,6 +66,27 @@ export async function testAIConnection(
   return { ok: true, ms: res.ms, model: res.model };
 }
 
+export async function fetchAvailableAIModels(
+  settings: Pick<AppSettings, 'aiBaseUrl' | 'aiApiKey'>
+): Promise<string[]> {
+  const res = await fetch('/api/ai/models', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      baseUrl: settings.aiBaseUrl,
+      apiKey: settings.aiApiKey,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `拉取模型列表失败 (HTTP ${res.status})`);
+  }
+  return Array.isArray((data as { models?: string[] }).models)
+    ? (data as { models: string[] }).models
+    : [];
+}
+
 function extractJsonObject(raw: string): Record<string, unknown> {
   const cleaned = raw
     .replace(/^```(?:json)?\s*/i, '')

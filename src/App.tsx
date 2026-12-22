@@ -208,7 +208,6 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
   const [activeTool, setActiveTool] = useState<DrawingTool>('crosshair');
   const [magnetMode, setMagnetMode] = useState<boolean>(false);
   const [drawingsByKey, setDrawingsByKey] = useState<Record<string, DrawingItem[]>>({});
-  const [alertsByKey, setAlertsByKey] = useState<Record<string, PriceAlert[]>>({});
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -472,7 +471,9 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         const res = await sendWebhookSignal(signal, {
           format: settings.webhookFormat,
           channel: settings.webhookChannel,
+          dedupeKey,
         });
+        if ((res as { deduplicated?: boolean }).deduplicated) return;
         showQuickToast(
           `📡 已自动推送信号到 Webhook · ${signal.symbol}`,
           `${res.format} (${res.ms}ms)`,
@@ -1231,9 +1232,13 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
 
   const drawingKey = `${market}:${symbol}`;
   const currentDrawings = drawingsByKey[drawingKey] ?? [];
+  const allPriceAlerts = useMemo(
+    () => (Array.isArray(settings.priceAlerts) ? settings.priceAlerts : []),
+    [settings.priceAlerts]
+  );
   const currentAlerts = useMemo(
-    () => (alertsByKey[drawingKey] ?? []).filter((a) => !a.triggered),
-    [alertsByKey, drawingKey]
+    () => allPriceAlerts.filter((a) => !a.triggered && a.symbol === symbol && a.market === market),
+    [allPriceAlerts, market, symbol]
   );
 
   const copyToClipboard = useCallback(
@@ -1296,52 +1301,48 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         triggered: false,
         createdAt: Date.now(),
       };
-      setAlertsByKey((prev) => ({
-        ...prev,
-        [drawingKey]: [...(prev[drawingKey] ?? []), alert],
-      }));
+      const nextAlerts = [...allPriceAlerts.filter((a) => !a.triggered), alert].slice(-80);
+      handleUpdateSettings({ priceAlerts: nextAlerts });
       const formatted = formatPrice(targetPrice, info.pricePrecision);
       showQuickToast(
-        `已设置价格预警 · ${info.displayCode}`,
-        `${direction === 'above' ? '向上突破' : '向下跌破'} ${formatted} 时响铃提醒`,
+        `已设置 7×24 价格预警 · ${info.displayCode}`,
+        `${direction === 'above' ? '向上突破' : '向下跌破'} ${formatted} 时响铃并后台推送`,
         'info',
         3600
       );
     },
-    [candles, drawingKey, market, showQuickToast, symbol, tickers]
+    [allPriceAlerts, candles, handleUpdateSettings, market, showQuickToast, symbol, tickers]
   );
 
   const handleClearPriceAlerts = useCallback(() => {
-    setAlertsByKey((prev) => ({ ...prev, [drawingKey]: [] }));
+    const remaining = allPriceAlerts.filter(
+      (a) => !(a.symbol === symbol && a.market === market)
+    );
+    handleUpdateSettings({ priceAlerts: remaining });
     showQuickToast('已清除当前标的全部价格预警');
-  }, [drawingKey, showQuickToast]);
+  }, [allPriceAlerts, handleUpdateSettings, market, showQuickToast, symbol]);
 
-  // Monitor live tickers and trigger crossed price alerts
+  // Monitor live tickers and trigger crossed price alerts (also monitored 7x24 on server when unfocused/closed!)
   useEffect(() => {
     const newlyTriggered: { alert: PriceAlert; currentPrice: number }[] = [];
-    for (const list of Object.values(alertsByKey)) {
-      for (const alert of list) {
-        if (alert.triggered) continue;
-        const t = tickers[alert.symbol];
-        if (!t || !Number.isFinite(t.price) || t.price <= 0) continue;
-        const hit =
-          (alert.direction === 'above' && t.price >= alert.price) ||
-          (alert.direction === 'below' && t.price <= alert.price);
-        if (hit) {
-          newlyTriggered.push({ alert, currentPrice: t.price });
-        }
+    for (const alert of allPriceAlerts) {
+      if (alert.triggered) continue;
+      const t = tickers[alert.symbol];
+      if (!t || !Number.isFinite(t.price) || t.price <= 0) continue;
+      const hit =
+        (alert.direction === 'above' && t.price >= alert.price) ||
+        (alert.direction === 'below' && t.price <= alert.price);
+      if (hit) {
+        newlyTriggered.push({ alert, currentPrice: t.price });
       }
     }
     if (newlyTriggered.length === 0) return;
 
     const hitIds = new Set(newlyTriggered.map((x) => x.alert.id));
-    setAlertsByKey((prev) => {
-      const next: Record<string, PriceAlert[]> = {};
-      for (const [k, list] of Object.entries(prev)) {
-        next[k] = list.map((a) => (hitIds.has(a.id) ? { ...a, triggered: true } : a));
-      }
-      return next;
-    });
+    const nextAlerts = allPriceAlerts.map((a) =>
+      hitIds.has(a.id) ? { ...a, triggered: true } : a
+    );
+    handleUpdateSettings({ priceAlerts: nextAlerts });
 
     playNewsAlertSound();
     const first = newlyTriggered[0];
@@ -1379,7 +1380,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         direction: hitItem.alert.direction,
       });
     }
-  }, [alertsByKey, maybeAutoPushWebhook, showQuickToast, tickers]);
+  }, [allPriceAlerts, handleUpdateSettings, maybeAutoPushWebhook, showQuickToast, tickers]);
 
   const handleToolComplete = useCallback(() => {
     setActiveTool('crosshair');
@@ -1720,8 +1721,12 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
       setDaemonStats(data.daemon);
       setServerTasks(data.tasks);
       setServerEvents(data.events);
-      if (data.paperAccount) {
-        setSettings((prev) => ({ ...prev, paperAccount: data.paperAccount! }));
+      if (data.paperAccount || data.priceAlerts) {
+        setSettings((prev) => ({
+          ...prev,
+          ...(data.paperAccount ? { paperAccount: data.paperAccount } : {}),
+          ...(Array.isArray(data.priceAlerts) ? { priceAlerts: data.priceAlerts } : {}),
+        }));
       }
     } catch {
       // ignore transient network errors
@@ -1735,7 +1740,16 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     const id = window.setInterval(() => {
       void refreshDaemonState();
     }, pollMs);
-    return () => window.clearInterval(id);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshDaemonState();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [quantOpen, quantTab, refreshDaemonState, vaultReady]);
 
   const handleDeployServerTask = useCallback(

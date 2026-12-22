@@ -1,4 +1,4 @@
-import { MarketType, ThemeMode } from './market';
+import { MarketType, PriceAlert, ThemeMode } from './market';
 import { USProvider } from '../services/usStockService';
 import { CryptoProvider } from '../services/cryptoService';
 import { DEFAULT_PAPER_ACCOUNT, PaperAccountState } from '../services/quantEngine';
@@ -281,6 +281,8 @@ export interface AppSettings {
   watchlistRemovedKeys: string[];
   // Persistent Paper Trading Account (synced per Google account)
   paperAccount: PaperAccountState;
+  // Persistent Chart Right-Click Price Alerts (monitored 7x24 on server!)
+  priceAlerts: PriceAlert[];
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -324,6 +326,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   watchlistCustomItems: [],
   watchlistRemovedKeys: [],
   paperAccount: DEFAULT_PAPER_ACCOUNT,
+  priceAlerts: [],
 };
 
 export interface ResolvedAIModuleEndpoint {

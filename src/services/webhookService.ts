@@ -39,7 +39,7 @@ export const WEBHOOK_FORMAT_LABELS: Record<WebhookFormat, string> = {
 
 export async function sendWebhookSignal(
   signal: WebhookSignalPayload,
-  options?: { format?: WebhookFormat; webhookUrl?: string; channel?: string }
+  options?: { format?: WebhookFormat; webhookUrl?: string; channel?: string; dedupeKey?: string }
 ): Promise<WebhookSendResult> {
   const res = await fetch('/api/webhook/send', {
     method: 'POST',
@@ -50,6 +50,7 @@ export async function sendWebhookSignal(
       format: options?.format ?? 'auto',
       webhookUrl: options?.webhookUrl ?? '',
       channel: options?.channel,
+      dedupeKey: options?.dedupeKey ?? '',
     }),
   });
   const data = await res.json().catch(() => ({}));

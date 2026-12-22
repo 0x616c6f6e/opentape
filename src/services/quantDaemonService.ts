@@ -1,4 +1,4 @@
-import { MarketType, Timeframe } from '../types/market';
+import { MarketType, PriceAlert, Timeframe } from '../types/market';
 import { PaperAccountState, StrategyConfig } from './quantEngine';
 
 export interface ServerStrategyTask {
@@ -51,6 +51,8 @@ export interface QuantDaemonStateResponse {
   tasks: ServerStrategyTask[];
   events: ServerSignalEvent[];
   paperAccount?: PaperAccountState;
+  priceAlerts?: PriceAlert[];
+  serverNewsLastAt?: number;
 }
 
 export interface QuantRunNowResponse extends QuantDaemonStateResponse {

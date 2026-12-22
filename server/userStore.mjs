@@ -188,6 +188,12 @@ function defaultVaultRecord(user) {
     newsConfig: null,
     serverTasks: [],
     serverEvents: [],
+    serverNewsState: {
+      lastCollectedAt: 0,
+      hydrated: false,
+      seenIds: [],
+      pushedKeys: [],
+    },
   };
 }
 
@@ -326,6 +332,16 @@ export function loadUserVault(user) {
       },
       serverTasks: Array.isArray(decrypted.serverTasks) ? decrypted.serverTasks : [],
       serverEvents: Array.isArray(decrypted.serverEvents) ? decrypted.serverEvents : [],
+      serverNewsState: {
+        lastCollectedAt: Number(decrypted.serverNewsState?.lastCollectedAt) || 0,
+        hydrated: Boolean(decrypted.serverNewsState?.hydrated),
+        seenIds: Array.isArray(decrypted.serverNewsState?.seenIds)
+          ? decrypted.serverNewsState.seenIds
+          : [],
+        pushedKeys: Array.isArray(decrypted.serverNewsState?.pushedKeys)
+          ? decrypted.serverNewsState.pushedKeys
+          : [],
+      },
     };
   } catch {
     return fallback;
@@ -415,6 +431,10 @@ export function updateUserVault(user, patch) {
       Array.isArray(patch.serverTasks) ? patch.serverTasks : current.serverTasks || [],
     serverEvents:
       Array.isArray(patch.serverEvents) ? patch.serverEvents : current.serverEvents || [],
+    serverNewsState:
+      patch.serverNewsState && typeof patch.serverNewsState === 'object'
+        ? patch.serverNewsState
+        : current.serverNewsState,
   };
 
   if (patch.secrets && typeof patch.secrets === 'object') {

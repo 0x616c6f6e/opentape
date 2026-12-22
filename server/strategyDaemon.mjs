@@ -287,6 +287,334 @@ async function checkOpenPaperPositionsSLTPForVault(vault) {
   return changed;
 }
 
+function extractJsonObj(raw) {
+  const cleaned = String(raw || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const s = cleaned.indexOf('{');
+  const e = cleaned.lastIndexOf('}');
+  if (s === -1 || e <= s) return null;
+  try {
+    return JSON.parse(cleaned.slice(s, e + 1));
+  } catch {
+    return null;
+  }
+}
+
+function hasPushedKey(vault, key) {
+  const list = Array.isArray(vault.serverNewsState?.pushedKeys)
+    ? vault.serverNewsState.pushedKeys
+    : [];
+  return list.includes(key);
+}
+
+function recordPushedKey(vault, key) {
+  const prev = Array.isArray(vault.serverNewsState?.pushedKeys)
+    ? vault.serverNewsState.pushedKeys
+    : [];
+  vault.serverNewsState = {
+    ...(vault.serverNewsState || {}),
+    pushedKeys: [key, ...prev.filter((k) => k !== key)].slice(0, 200),
+  };
+}
+
+/**
+ * 7x24 Server-side News Monitor + L1 AI Auto-Scoring + Translator + Jev Screening + Webhook Push.
+ * Runs even when the browser tab is unfocused, minimized, or completely closed!
+ */
+async function checkServerNewsRadarForVault(vault) {
+  const newsCfg = vault.newsConfig;
+  const prefs = vault.preferences || {};
+  if (!daemonDeps?.collectNews) return false;
+  if (!newsCfg?.enabled || !(Number(newsCfg.intervalSeconds) > 0)) return false;
+  if (!prefs.webhookEnabled || !vault.secrets?.webhookUrl) return false;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const state = vault.serverNewsState || {
+    lastCollectedAt: 0,
+    hydrated: false,
+    seenIds: [],
+    pushedKeys: [],
+  };
+  const intervalSec = Math.max(30, Number(newsCfg.intervalSeconds) || 60);
+  if (state.lastCollectedAt && nowSec - state.lastCollectedAt < intervalSec) {
+    return false;
+  }
+
+  const collected = await daemonDeps.collectNews(vault);
+  const items = Array.isArray(collected?.items) ? collected.items : [];
+  const seenSet = new Set(Array.isArray(state.seenIds) ? state.seenIds : []);
+  const wasHydrated = Boolean(state.hydrated);
+
+  const keywords = Array.isArray(newsCfg.keywords)
+    ? newsCfg.keywords.map((k) => String(k || '').trim().toLowerCase()).filter(Boolean)
+    : [];
+
+  const newlyArrived = [];
+  for (const item of items) {
+    if (!item?.id) continue;
+    if (!seenSet.has(item.id)) {
+      seenSet.add(item.id);
+      if (wasHydrated) {
+        const hay = `${item.title || ''} ${item.summary || ''}`.toLowerCase();
+        const matchedKw = keywords.filter((kw) => hay.includes(kw));
+        if (newsCfg.onlyKeywordMatches && keywords.length > 0 && matchedKw.length === 0) {
+          continue;
+        }
+        newlyArrived.push({ ...item, matchedKeywords: matchedKw });
+      }
+    }
+  }
+
+  vault.serverNewsState = {
+    ...state,
+    lastCollectedAt: nowSec,
+    hydrated: true,
+    seenIds: Array.from(seenSet).slice(-300),
+  };
+
+  if (!wasHydrated || newlyArrived.length === 0) {
+    return true;
+  }
+
+  const minImpact = Number(prefs.webhookMinImpact) || 7;
+  const sentFilter = prefs.webhookSentimentFilter || 'directional';
+
+  for (const article of newlyArrived.slice(0, 3)) {
+    // 1. Optional Jev System-1 auto-screen
+    if (prefs.jevAutoScreenNews && prefs.webhookPushOnJevSignal && vault.secrets?.jevApiKey && daemonDeps.screenJev) {
+      const jevKey = `jev:${article.id}`;
+      if (!hasPushedKey(vault, jevKey)) {
+        try {
+          const jev = await daemonDeps.screenJev(vault, article);
+          const passSent = sentFilter === 'all' || jev.sentiment !== 'neutral';
+          if (jev.impactScore10 >= minImpact && passSent) {
+            recordPushedKey(vault, jevKey);
+            let webhookStatus = '';
+            try {
+              const wh = await daemonDeps.dispatchWebhook(vault, {
+                type: 'jev_news',
+                symbol: article.symbol,
+                market: article.market,
+                sentiment: jev.sentiment,
+                impactScore: jev.impactScore10,
+                novelty: `突发概率 ${(jev.breakingProb * 100).toFixed(0)}%`,
+                title: article.title,
+                summary: article.summary || article.title,
+                reason: `7×24 后台 Jev 方向置信 ${(jev.sentimentConfidence * 100).toFixed(0)}%`,
+                source: article.source,
+                tier: 'Jev',
+                model: prefs.jevModel || 'jev-latest',
+                url: article.url,
+              });
+              webhookStatus = `✓ ${wh.format} (${wh.ms}ms)`;
+            } catch (err) {
+              webhookStatus = `✕ ${err instanceof Error ? err.message : '推送失败'}`;
+            }
+            appendServerEvent(vault, {
+              id: `se_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: Date.now(),
+              taskId: 'news_jev',
+              symbol: article.symbol,
+              market: article.market,
+              timeframe: 'NEWS',
+              signal: jev.sentiment === 'bearish' ? 'sell' : 'buy',
+              price: 0,
+              reason: `[Jev ${jev.impactScore10}/10] ${article.title}`,
+              paperAction: '',
+              webhookStatus,
+            });
+          }
+        } catch {
+          // ignore transient Jev error
+        }
+      }
+    }
+
+    // 2. Optional AI L1 auto-score + dedicated translator
+    if (prefs.aiAutoAnalyzeNews && prefs.webhookPushOnAINews && daemonDeps.callAI) {
+      const aiKey = `ai:${article.id}`;
+      if (!hasPushedKey(vault, aiKey)) {
+        try {
+          const enSys = `You are a Wall Street buy-side event-driven analyst. Evaluate this news item strictly in English and return ONLY one valid JSON object:
+{"summary":"Concise 1-sentence factual takeaway (max 25 words)","sentiment":"bullish"|"bearish"|"neutral","impactScore":1-10,"novelty":"Breaking"|"Update"|"Opinion","reason":"Concise market-impact rationale (max 35 words)"}`;
+          const enUser = `Asset: ${article.symbol} (${article.market})\nSource: ${article.source}\nHeadline: ${article.title}\nSummary: ${article.summary || 'N/A'}`;
+          const st1 = await daemonDeps.callAI(
+            vault,
+            'L1',
+            [
+              { role: 'system', content: enSys },
+              { role: 'user', content: enUser },
+            ],
+            0.15
+          );
+          const parsed = extractJsonObj(st1.content);
+          if (parsed) {
+            const sentRaw = String(parsed.sentiment ?? 'neutral').toLowerCase();
+            const sentiment = sentRaw === 'bullish' || sentRaw === 'bearish' ? sentRaw : 'neutral';
+            const impactScore = Math.max(1, Math.min(10, Math.round(Number(parsed.impactScore) || 5)));
+            const passSent = sentFilter === 'all' || sentiment !== 'neutral';
+
+            if (impactScore >= minImpact && passSent) {
+              let zhSummary = String(parsed.summary ?? article.title).trim();
+              let zhReason = String(parsed.reason ?? '').trim();
+              if (prefs.aiTranslateToZh !== false) {
+                try {
+                  const tr = await daemonDeps.callAI(
+                    vault,
+                    'translator',
+                    [
+                      {
+                        role: 'system',
+                        content:
+                          'Translate financial news analysis EN -> Simplified Chinese. Return ONLY valid JSON: {"zhSummary":"...","zhReason":"..."}. Preserve tickers and numbers verbatim.',
+                      },
+                      { role: 'user', content: JSON.stringify({ summary: zhSummary, reason: zhReason }) },
+                    ],
+                    0.1
+                  );
+                  const tj = extractJsonObj(tr.content);
+                  if (tj?.zhSummary) zhSummary = String(tj.zhSummary).trim();
+                  if (tj?.zhReason) zhReason = String(tj.zhReason).trim();
+                } catch {
+                  // fallback to English
+                }
+              }
+
+              recordPushedKey(vault, aiKey);
+              let webhookStatus = '';
+              try {
+                const wh = await daemonDeps.dispatchWebhook(vault, {
+                  type: 'ai_news',
+                  symbol: article.symbol,
+                  market: article.market,
+                  sentiment,
+                  impactScore,
+                  novelty: String(parsed.novelty || '7×24 新闻信号'),
+                  title: article.title,
+                  summary: zhSummary,
+                  reason: zhReason,
+                  source: article.source,
+                  tier: 'L1',
+                  model: `${st1.provider || 'AI'}·${st1.model}`,
+                  url: article.url,
+                });
+                webhookStatus = `✓ ${wh.format} (${wh.ms}ms)`;
+              } catch (err) {
+                webhookStatus = `✕ ${err instanceof Error ? err.message : '推送失败'}`;
+              }
+
+              appendServerEvent(vault, {
+                id: `se_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                timestamp: Date.now(),
+                taskId: 'news_ai',
+                symbol: article.symbol,
+                market: article.market,
+                timeframe: 'NEWS',
+                signal: sentiment === 'bearish' ? 'sell' : 'buy',
+                price: 0,
+                reason: `[AI ${impactScore}/10] ${zhSummary}`,
+                paperAction: '',
+                webhookStatus,
+              });
+            }
+          }
+        } catch {
+          // ignore transient AI error
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+/**
+ * 7x24 Server-side Price Alert watcher (chart right-click price alerts work even with browser closed!)
+ */
+async function checkPriceAlertsForVault(vault) {
+  const alerts = Array.isArray(vault.preferences?.priceAlerts)
+    ? vault.preferences.priceAlerts
+    : [];
+  const activeAlerts = alerts.filter((a) => a && !a.triggered && Number(a.price) > 0);
+  if (activeAlerts.length === 0) return false;
+
+  const priceByKey = new Map();
+  for (const al of activeAlerts) {
+    const k = `${al.market}:${al.symbol}`;
+    if (priceByKey.has(k)) continue;
+    try {
+      const res = await daemonDeps.fetchCandles(al.market, al.symbol, '15m', vault);
+      const last = res.candles[res.candles.length - 1];
+      if (last && Number.isFinite(last.close) && last.close > 0) {
+        priceByKey.set(k, { price: last.close, provider: res.provider });
+      }
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  let changed = false;
+  const prefs = vault.preferences || {};
+
+  for (const al of activeAlerts) {
+    const info = priceByKey.get(`${al.market}:${al.symbol}`);
+    if (!info) continue;
+    const hit =
+      (al.direction === 'above' && info.price >= al.price) ||
+      (al.direction === 'below' && info.price <= al.price);
+    if (!hit) continue;
+
+    al.triggered = true;
+    changed = true;
+
+    const dedupeKey = `alert:${al.id}`;
+    let webhookStatus = '';
+    if (
+      prefs.webhookEnabled &&
+      prefs.webhookPushOnPriceAlert &&
+      vault.secrets?.webhookUrl &&
+      !hasPushedKey(vault, dedupeKey)
+    ) {
+      recordPushedKey(vault, dedupeKey);
+      try {
+        const wh = await daemonDeps.dispatchWebhook(vault, {
+          type: 'price_alert',
+          symbol: al.symbol,
+          market: al.market,
+          sentiment: al.direction === 'above' ? 'bullish' : 'bearish',
+          title: `${al.symbol} 价格${al.direction === 'above' ? '向上突破' : '向下跌破'} ${al.price}`,
+          summary: `7×24 后台监测现价 ${info.price}，已触发设定预警价 ${al.price}`,
+          source: `OpenTape 7×24 (${info.provider})`,
+          price: info.price,
+          targetPrice: al.price,
+          direction: al.direction,
+        });
+        webhookStatus = `✓ ${wh.format} (${wh.ms}ms)`;
+      } catch (err) {
+        webhookStatus = `✕ ${err instanceof Error ? err.message : '推送失败'}`;
+      }
+    }
+
+    appendServerEvent(vault, {
+      id: `se_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: Date.now(),
+      taskId: 'price_alert',
+      symbol: al.symbol,
+      market: al.market,
+      timeframe: 'ALERT',
+      signal: al.direction === 'above' ? 'buy' : 'sell',
+      price: info.price,
+      reason: `价格${al.direction === 'above' ? '突破' : '跌破'}预警线 ${al.price}`,
+      paperAction: '',
+      webhookStatus,
+    });
+  }
+
+  return changed;
+}
+
 async function runDaemonTick() {
   if (!daemonDeps || tickInProgress) return;
   tickInProgress = true;
@@ -316,6 +644,20 @@ async function runDaemonTick() {
         if (sltpChanged) dirty = true;
       } catch {
         // ignore SL/TP guard errors
+      }
+
+      try {
+        const alertsChanged = await checkPriceAlertsForVault(vault);
+        if (alertsChanged) dirty = true;
+      } catch {
+        // ignore price alert errors
+      }
+
+      try {
+        const newsChanged = await checkServerNewsRadarForVault(vault);
+        if (newsChanged) dirty = true;
+      } catch {
+        // ignore news radar errors
       }
 
       if (dirty) {

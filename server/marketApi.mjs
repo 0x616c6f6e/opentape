@@ -1366,35 +1366,253 @@ export async function callAIForVault(vault, moduleId, messages, temperature = 0.
   const baseUrl = String(channel.baseUrl || vault?.preferences?.aiBaseUrl || '')
     .trim()
     .replace(/\/+$/, '');
+  const protocol = String(channel.protocol || vault?.preferences?.aiProtocol || 'auto').trim();
   const apiKey = getProviderApiKeyFromVault(vault, provider);
-  const model = String(
-    mod?.model || vault?.preferences?.aiModelFast || vault?.preferences?.aiModelStandard || ''
-  ).trim();
+  const fallbackModel =
+    moduleId === 'translator'
+      ? vault?.preferences?.aiModelTranslator || vault?.preferences?.aiModelFast
+      : vault?.preferences?.aiModelFast || vault?.preferences?.aiModelStandard;
+  const model = String(mod?.model || fallbackModel || '').trim();
   const userProxy = getUserProxyConfig(vault || {});
 
   if (!baseUrl || !model) {
     throw new Error('AI 模块未配置');
   }
 
-  // OpenAI Chat Completions lightweight call for server-side L1 confirmation
   const stripped = baseUrl.replace(/\/(chat\/completions|responses|messages|models)$/i, '');
-  const endpoint = /\/v\d+(beta)?(\/openai)?$/i.test(stripped)
-    ? `${stripped}/chat/completions`
-    : `${stripped}/v1/chat/completions`;
-  const headers = {};
-  if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+  const buildEp = (suffix) =>
+    /\/v\d+(beta)?(\/openai)?$/i.test(stripped) ? `${stripped}${suffix}` : `${stripped}/v1${suffix}`;
 
-  const upstream = await safePostJson(
-    endpoint,
-    { model, messages, temperature },
-    headers,
-    { proxyCfg: userProxy, timeoutMs: 25000 }
-  );
-  if (upstream.status < 200 || upstream.status >= 300) {
-    throw new Error(`HTTP ${upstream.status}`);
+  const parseSse = (rawText) => {
+    let content = '';
+    let modelOut = '';
+    for (const line of String(rawText || '').split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t.startsWith('data:')) continue;
+      const d = t.slice(5).trim();
+      if (!d || d === '[DONE]') continue;
+      try {
+        const evt = JSON.parse(d);
+        if (evt?.response?.model) modelOut = evt.response.model;
+        if (evt?.model) modelOut = evt.model;
+        if (evt?.type === 'response.output_text.delta' && typeof evt.delta === 'string') {
+          content += evt.delta;
+        } else if (evt?.type === 'response.completed' && evt?.response) {
+          if (typeof evt.response.output_text === 'string' && evt.response.output_text) {
+            content = evt.response.output_text;
+          } else if (Array.isArray(evt.response.output)) {
+            const parts = [];
+            for (const item of evt.response.output) {
+              for (const part of item?.content || []) {
+                if ((part?.type === 'output_text' || part?.type === 'text') && typeof part?.text === 'string') {
+                  parts.push(part.text);
+                }
+              }
+            }
+            if (parts.length > 0) content = parts.join('\n');
+          }
+        } else if (evt?.choices?.[0]?.delta?.content) {
+          content += evt.choices[0].delta.content;
+        } else if (evt?.type === 'content_block_delta' && evt?.delta?.type === 'text_delta') {
+          content += evt.delta.text;
+        }
+      } catch {
+        // ignore non-JSON SSE lines
+      }
+    }
+    return { content, model: modelOut || model };
+  };
+
+  const callResponses = async () => {
+    const endpoint = baseUrl.endsWith('/responses') ? baseUrl : buildEp('/responses');
+    const headers = { Accept: 'text/event-stream, application/json' };
+    if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+    const sys = [];
+    const input = [];
+    for (const m of messages) {
+      if (m.role === 'system') sys.push(String(m.content || ''));
+      else {
+        const isAsst = m.role === 'assistant';
+        input.push({
+          type: 'message',
+          role: isAsst ? 'assistant' : 'user',
+          content: [{ type: isAsst ? 'output_text' : 'input_text', text: String(m.content || '') }],
+        });
+      }
+    }
+    const payload = {
+      model,
+      instructions: sys.join('\n\n').trim() || 'You are a helpful financial analysis assistant.',
+      input,
+      store: false,
+      stream: true,
+    };
+    let up = await safePostJson(endpoint, payload, headers, { proxyCfg: userProxy, timeoutMs: 45000 });
+    if (up.status === 400 && /stream/i.test(up.text || '')) {
+      up = await safePostJson(
+        endpoint,
+        { ...payload, stream: false },
+        { ...headers, Accept: 'application/json' },
+        { proxyCfg: userProxy, timeoutMs: 45000 }
+      );
+    }
+    if (up.status < 200 || up.status >= 300) {
+      return { ok: false, status: up.status, error: up.text.slice(0, 200) };
+    }
+    const trimmed = up.text.trimStart();
+    if (trimmed.startsWith('data:') || trimmed.startsWith('event:') || up.text.includes('\ndata:')) {
+      return { ok: true, ...parseSse(up.text) };
+    }
+    const parsed = JSON.parse(up.text || '{}');
+    let content = typeof parsed?.output_text === 'string' ? parsed.output_text : '';
+    if (!content && Array.isArray(parsed?.output)) {
+      const parts = [];
+      for (const item of parsed.output) {
+        for (const part of item?.content || []) {
+          if ((part?.type === 'output_text' || part?.type === 'text') && typeof part?.text === 'string') {
+            parts.push(part.text);
+          }
+        }
+      }
+      content = parts.join('\n');
+    }
+    return { ok: true, content, model: parsed.model ?? model };
+  };
+
+  const callChat = async () => {
+    const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : buildEp('/chat/completions');
+    const headers = {};
+    if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+    let up = await safePostJson(
+      endpoint,
+      { model, messages, temperature },
+      headers,
+      { proxyCfg: userProxy, timeoutMs: 45000 }
+    );
+    if (up.status === 400 && /temperature/i.test(up.text || '')) {
+      up = await safePostJson(endpoint, { model, messages }, headers, { proxyCfg: userProxy, timeoutMs: 45000 });
+    }
+    if (up.status < 200 || up.status >= 300) {
+      return { ok: false, status: up.status, error: up.text.slice(0, 200) };
+    }
+    if (up.text.trimStart().startsWith('data:') || up.text.includes('\ndata:')) {
+      return { ok: true, ...parseSse(up.text) };
+    }
+    const parsed = JSON.parse(up.text || '{}');
+    return { ok: true, content: parsed?.choices?.[0]?.message?.content ?? '', model: parsed.model ?? model };
+  };
+
+  const callAnthropic = async () => {
+    const endpoint = baseUrl.endsWith('/messages') ? baseUrl : buildEp('/messages');
+    const headers = { 'anthropic-version': '2023-06-01' };
+    if (apiKey) {
+      headers['x-api-key'] = apiKey;
+      headers['Authorization'] = `Bearer ${apiKey}`;
+    }
+    const sys = [];
+    const anth = [];
+    for (const m of messages) {
+      if (m.role === 'system') sys.push(String(m.content || ''));
+      else anth.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '') });
+    }
+    const up = await safePostJson(
+      endpoint,
+      { model, max_tokens: 1200, messages: anth, ...(sys.length ? { system: sys.join('\n\n') } : {}) },
+      headers,
+      { proxyCfg: userProxy, timeoutMs: 45000 }
+    );
+    if (up.status < 200 || up.status >= 300) {
+      return { ok: false, status: up.status, error: up.text.slice(0, 200) };
+    }
+    const parsed = JSON.parse(up.text || '{}');
+    const text = (Array.isArray(parsed?.content) ? parsed.content : [])
+      .filter((b) => b?.type === 'text' && typeof b?.text === 'string')
+      .map((b) => b.text)
+      .join('\n');
+    return { ok: true, content: text, model: parsed.model ?? model };
+  };
+
+  let res;
+  if (protocol === 'anthropic' || (protocol === 'auto' && (/^claude/i.test(model) || baseUrl.endsWith('/messages')))) {
+    res = await callAnthropic();
+    if (!res.ok && protocol === 'auto' && (res.status === 404 || res.status === 405)) res = await callChat();
+  } else if (
+    protocol === 'openai-responses' ||
+    (protocol === 'auto' && (baseUrl.endsWith('/responses') || /sub2api/i.test(baseUrl)))
+  ) {
+    res = await callResponses();
+    if (!res.ok && protocol === 'auto' && (res.status === 404 || res.status === 405)) res = await callChat();
+  } else if (protocol === 'openai-chat') {
+    res = await callChat();
+  } else {
+    res = await callChat();
+    if (!res.ok && (res.status === 404 || res.status === 405 || res.status === 503)) {
+      const fb = await callResponses();
+      if (fb.ok) res = fb;
+    }
   }
-  const parsed = JSON.parse(upstream.text || '{}');
-  return { content: parsed?.choices?.[0]?.message?.content ?? '', model: parsed.model ?? model };
+
+  if (!res.ok) {
+    throw new Error(`AI HTTP ${res.status}: ${res.error}`);
+  }
+  return { content: res.content, model: res.model, provider };
+}
+
+export async function collectNewsForVault(vault) {
+  const cfg = vault?.newsConfig;
+  const targets = Array.isArray(cfg?.targets) ? cfg.targets : [];
+  if (targets.length === 0) {
+    return { items: [], sources: [], fetchedAt: Math.floor(Date.now() / 1000) };
+  }
+  const userProxy = getUserProxyConfig(vault || {});
+  const finnhubKey = String(vault?.secrets?.finnhubKey || '').trim();
+  const includeCnMacro = Boolean(cfg?.includeCnMacro);
+  return collectTargetNews(targets, finnhubKey, includeCnMacro, userProxy);
+}
+
+export async function screenNewsWithJevForVault(vault, article) {
+  const apiKey = String(vault?.secrets?.jevApiKey || '').trim();
+  const endpoint = String(
+    vault?.preferences?.jevEndpoint || 'https://api.typesafe.ai/v1/systemone'
+  ).trim();
+  const model = String(vault?.preferences?.jevModel || 'jev-latest').trim();
+  if (!apiKey || !endpoint) throw new Error('Jev 未配置');
+
+  const userProxy = getUserProxyConfig(vault || {});
+  const state = {
+    symbol: article.symbol,
+    market: article.market,
+    source: article.source,
+    headline: article.title,
+    summary: (article.summary || '').slice(0, 320),
+  };
+  const questions = {
+    sentiment: { type: 'enum', values: ['bullish', 'bearish', 'neutral'] },
+    isHighImpact: { type: 'boolean', description: 'Material price-moving catalyst (>=7/10)?' },
+    isBreaking: { type: 'boolean', description: 'Breaking new event rather than opinion/recap?' },
+  };
+  const up = await safePostJson(
+    endpoint,
+    { model, state, questions },
+    { Authorization: `Bearer ${apiKey}` },
+    { proxyCfg: userProxy, timeoutMs: 12000 }
+  );
+  if (up.status < 200 || up.status >= 300) {
+    throw new Error(`Jev HTTP ${up.status}`);
+  }
+  const parsed = JSON.parse(up.text || '{}');
+  const ans = parsed.answers || parsed.results || parsed;
+  const sentRaw = String(ans?.sentiment?.value ?? ans?.sentiment ?? 'neutral').toLowerCase();
+  const sentiment = sentRaw === 'bullish' || sentRaw === 'bearish' ? sentRaw : 'neutral';
+  const highProb = Number(ans?.isHighImpact?.probability ?? (ans?.isHighImpact?.value ? 0.8 : 0.3));
+  const breakProb = Number(ans?.isBreaking?.probability ?? (ans?.isBreaking?.value ? 0.8 : 0.3));
+  const impactScore10 = Math.max(1, Math.min(10, Math.round(highProb * 10)));
+  return {
+    sentiment,
+    sentimentConfidence: Number(ans?.sentiment?.probability ?? 0.7),
+    impactScore10,
+    breakingProb: breakProb,
+  };
 }
 
 export function ensureStrategyDaemonStarted() {
@@ -1402,6 +1620,8 @@ export function ensureStrategyDaemonStarted() {
     fetchCandles: fetchMarketCandlesForVault,
     dispatchWebhook: dispatchWebhookForVault,
     callAI: callAIForVault,
+    collectNews: collectNewsForVault,
+    screenJev: screenNewsWithJevForVault,
   });
 }
 
@@ -2164,6 +2384,10 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
         tasks: Array.isArray(vault.serverTasks) ? vault.serverTasks : [],
         events: Array.isArray(vault.serverEvents) ? vault.serverEvents : [],
         paperAccount: normalizePaperAccount(vault.preferences?.paperAccount),
+        priceAlerts: Array.isArray(vault.preferences?.priceAlerts)
+          ? vault.preferences.priceAlerts
+          : [],
+        serverNewsLastAt: Number(vault.serverNewsState?.lastCollectedAt) || 0,
       });
       return true;
     }
@@ -2200,7 +2424,7 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
       return true;
     }
 
-    // Webhook signal push & test (delegated to shared dispatchWebhookForVault)
+    // Webhook signal push & test (delegated to shared dispatchWebhookForVault + cross-client deduplication)
     if (
       (parsed.pathname === '/api/webhook/send' || parsed.pathname === '/api/webhook/test') &&
       req.method === 'POST'
@@ -2208,6 +2432,18 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
       const isTest = parsed.pathname === '/api/webhook/test';
+      const dedupeKey = !isTest && typeof body.dedupeKey === 'string' ? body.dedupeKey.trim() : '';
+
+      if (dedupeKey) {
+        const pushed = Array.isArray(vault.serverNewsState?.pushedKeys)
+          ? vault.serverNewsState.pushedKeys
+          : [];
+        if (pushed.includes(dedupeKey)) {
+          sendJson(200, { ok: true, format: 'deduped', ms: 0, deduplicated: true });
+          return true;
+        }
+      }
+
       const signal = isTest
         ? {
             type: 'ai_news',
@@ -2218,7 +2454,7 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
             novelty: '测试信号',
             title: 'OpenTape Webhook 信号推送连通测试',
             summary: '这是一条来自 OpenTape AI 监控引擎的测试信号，说明你的 Webhook 通道已就绪。',
-            reason: '后续当 AI 自动评分、7×24 策略或价格预警触发时，将自动按此格式实时推送。',
+            reason: '后续当 AI 自动评分、7×24 策略、新闻监控或价格预警触发时，将自动按此格式实时推送。',
             source: 'OpenTape',
             tier: 'L1',
             model: 'Webhook Self-Test',
@@ -2233,6 +2469,16 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
           channel: body.channel,
           isTest,
         });
+        if (dedupeKey) {
+          const prevKeys = Array.isArray(vault.serverNewsState?.pushedKeys)
+            ? vault.serverNewsState.pushedKeys
+            : [];
+          const nextState = {
+            ...(vault.serverNewsState || {}),
+            pushedKeys: [dedupeKey, ...prevKeys.filter((k) => k !== dedupeKey)].slice(0, 200),
+          };
+          saveUserVault(user, { ...vault, serverNewsState: nextState });
+        }
         sendJson(200, result);
       } catch (err) {
         const status = err && typeof err === 'object' && 'httpStatus' in err ? err.httpStatus : 400;

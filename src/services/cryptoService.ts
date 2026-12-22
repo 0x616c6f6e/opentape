@@ -33,7 +33,7 @@ export async function fetchCryptoKlines(
   timeframe: Timeframe,
   limit = 300,
   provider: CryptoProvider = 'auto'
-): Promise<{ candles: Candle[]; provider: ResolvedCryptoExchange }> {
+): Promise<{ candles: Candle[]; provider: ResolvedCryptoExchange; resolvedPair?: string }> {
   const url = `/api/crypto/klines?symbol=${encodeURIComponent(
     symbol
   )}&interval=${encodeURIComponent(timeframe)}&limit=${limit}&provider=${encodeURIComponent(
@@ -53,7 +53,8 @@ export async function fetchCryptoKlines(
   }
   const resolved = ((data as { provider?: ResolvedCryptoExchange }).provider ||
     'binance') as ResolvedCryptoExchange;
-  return { candles, provider: resolved };
+  const resolvedPair = (data as { resolvedPair?: string }).resolvedPair;
+  return { candles, provider: resolved, resolvedPair };
 }
 
 export async function fetchCryptoTickers(
@@ -92,7 +93,8 @@ export function subscribeCryptoKline(
     onCandle: (candle: Candle) => void;
     onOpen?: (mode: 'ws' | 'poll') => void;
     onError?: () => void;
-  }
+  },
+  resolvedPair?: string
 ): () => void {
   let closed = false;
   let ws: WebSocket | null = null;
@@ -212,7 +214,7 @@ export function subscribeCryptoKline(
             time: Math.floor(Date.now() / 1000),
             channel: 'spot.candlesticks',
             event: 'subscribe',
-            payload: [tfMap[timeframe], `${base}_${quote}`],
+            payload: [tfMap[timeframe], resolvedPair || `${base}_${quote}`],
           })
         );
         pingTimer = window.setInterval(() => {

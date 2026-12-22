@@ -7,9 +7,10 @@ import {
   MarketType,
   SymbolInfo,
   TickerData,
+  TOKENIZED_US_SYMBOLS,
 } from '../types/market';
 
-type SearchTab = 'all' | MarketType;
+type SearchTab = 'all' | MarketType | 'tokenized';
 export type SymbolSearchMode = 'switch' | 'add';
 
 interface SymbolSearchModalProps {
@@ -56,14 +57,17 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
         ? DEFAULT_US_SYMBOLS
         : tab === 'crypto'
         ? DEFAULT_CRYPTO_SYMBOLS
-        : [...DEFAULT_US_SYMBOLS, ...DEFAULT_CRYPTO_SYMBOLS];
+        : tab === 'tokenized'
+        ? TOKENIZED_US_SYMBOLS
+        : [...DEFAULT_US_SYMBOLS, ...TOKENIZED_US_SYMBOLS, ...DEFAULT_CRYPTO_SYMBOLS];
 
     const filtered = baseList.filter(
       (s) =>
         !q ||
         s.symbol.includes(q) ||
         s.displayCode.toUpperCase().includes(q) ||
-        s.name.toUpperCase().includes(q)
+        s.name.toUpperCase().includes(q) ||
+        s.exchange.toUpperCase().includes(q)
     );
 
     if (q.length >= 1) {
@@ -80,6 +84,22 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
             quoteAsset: 'USD',
             name: `加载美股标的 ${cleanUs}`,
             exchange: 'US Stock',
+            pricePrecision: 2,
+          });
+        }
+      }
+
+      if ((tab === 'all' || tab === 'tokenized') && cleanCrypto.length >= 2) {
+        const stem = cleanCrypto.replace(/USDT$/, '').replace(/(X|ON|G)$/, '');
+        const xSym = `${stem}XUSDT`;
+        if (stem.length >= 2 && !filtered.some((s) => s.market === 'crypto' && s.symbol === xSym)) {
+          filtered.push({
+            symbol: xSym,
+            market: 'crypto',
+            displayCode: `${stem}X/USDT`,
+            quoteAsset: 'USDT',
+            name: `加载美股 USDT 代币 ${stem}X (xStocks)`,
+            exchange: 'Gate xStocks',
             pricePrecision: 2,
           });
         }
@@ -168,6 +188,12 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
             onClick={() => setTab('us')}
           >
             美股（US）
+          </button>
+          <button
+            className={`tv-modal-tab ${tab === 'tokenized' ? 'active' : ''}`}
+            onClick={() => setTab('tokenized')}
+          >
+            美股代币 (USDT)
           </button>
           <button
             className={`tv-modal-tab ${tab === 'crypto' ? 'active' : ''}`}

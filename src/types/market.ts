@@ -129,6 +129,25 @@ export const DEFAULT_CRYPTO_SYMBOLS: SymbolInfo[] = [
   { symbol: 'SUIUSDT', market: 'crypto', displayCode: 'SUI/USDT', quoteAsset: 'USDT', name: 'Sui', exchange: 'Binance', pricePrecision: 4 },
 ];
 
+export const TOKENIZED_US_SYMBOLS: SymbolInfo[] = [
+  { symbol: 'NVDAXUSDT', market: 'crypto', displayCode: 'NVDAX/USDT', quoteAsset: 'USDT', name: '英伟达 美股代币 (xStocks)', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'TSLAXUSDT', market: 'crypto', displayCode: 'TSLAX/USDT', quoteAsset: 'USDT', name: '特斯拉 美股代币 (xStocks)', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'AAPLXUSDT', market: 'crypto', displayCode: 'AAPLX/USDT', quoteAsset: 'USDT', name: '苹果 美股代币 (xStocks)', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'MSFTONUSDT', market: 'crypto', displayCode: 'MSFTON/USDT', quoteAsset: 'USDT', name: '微软 美股代币 (Ondo)', exchange: 'Gate Ondo', pricePrecision: 2 },
+  { symbol: 'GOOGLXUSDT', market: 'crypto', displayCode: 'GOOGLX/USDT', quoteAsset: 'USDT', name: '谷歌 美股代币 (xStocks)', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'AMZNXUSDT', market: 'crypto', displayCode: 'AMZNX/USDT', quoteAsset: 'USDT', name: '亚马逊 美股代币 (xStocks)', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'METAXUSDT', market: 'crypto', displayCode: 'METAX/USDT', quoteAsset: 'USDT', name: 'Meta 美股代币 (xStocks)', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'MSTRXUSDT', market: 'crypto', displayCode: 'MSTRX/USDT', quoteAsset: 'USDT', name: 'Strategy (MSTR) 美股代币', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'COINXUSDT', market: 'crypto', displayCode: 'COINX/USDT', quoteAsset: 'USDT', name: 'Coinbase 美股代币 (xStocks)', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'SPYXUSDT', market: 'crypto', displayCode: 'SPYX/USDT', quoteAsset: 'USDT', name: '标普500 ETF 代币 (xStocks)', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'QQQXUSDT', market: 'crypto', displayCode: 'QQQX/USDT', quoteAsset: 'USDT', name: '纳指100 ETF 代币 (xStocks)', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'HOODXUSDT', market: 'crypto', displayCode: 'HOODX/USDT', quoteAsset: 'USDT', name: 'Robinhood 美股代币 (xStocks)', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'PLTRONUSDT', market: 'crypto', displayCode: 'PLTRON/USDT', quoteAsset: 'USDT', name: 'Palantir 美股代币 (Ondo)', exchange: 'Gate Ondo', pricePrecision: 2 },
+  { symbol: 'AMDONUSDT', market: 'crypto', displayCode: 'AMDON/USDT', quoteAsset: 'USDT', name: 'AMD 美股代币 (Ondo)', exchange: 'Gate Ondo', pricePrecision: 2 },
+  { symbol: 'CRCLXUSDT', market: 'crypto', displayCode: 'CRCLX/USDT', quoteAsset: 'USDT', name: 'Circle 美股代币 (xStocks)', exchange: 'Gate xStocks', pricePrecision: 2 },
+  { symbol: 'BABAONUSDT', market: 'crypto', displayCode: 'BABAON/USDT', quoteAsset: 'USDT', name: '阿里巴巴 美股代币 (Ondo)', exchange: 'Gate Ondo', pricePrecision: 2 },
+];
+
 export function getDefaultSymbols(market: MarketType): SymbolInfo[] {
   return market === 'us' ? DEFAULT_US_SYMBOLS : DEFAULT_CRYPTO_SYMBOLS;
 }
@@ -143,18 +162,21 @@ export function getSymbolInfo(symbol: string, market?: MarketType): SymbolInfo {
   if (foundUs && (!market || market === 'us')) return foundUs;
   const foundCrypto = DEFAULT_CRYPTO_SYMBOLS.find((s) => s.symbol === upper);
   if (foundCrypto && (!market || market === 'crypto')) return foundCrypto;
+  const foundTokenized = TOKENIZED_US_SYMBOLS.find((s) => s.symbol === upper);
+  if (foundTokenized && (!market || market === 'crypto')) return foundTokenized;
 
   const inferredMarket: MarketType = market ?? (upper.endsWith('USDT') ? 'crypto' : 'us');
   if (inferredMarket === 'crypto') {
     const base = upper.replace(/USDT$/, '');
+    const looksTokenized = /(X|ON|G)$/.test(base) && base.length >= 4;
     return {
       symbol: upper,
       market: 'crypto',
       displayCode: `${base}/USDT`,
       quoteAsset: 'USDT',
-      name: `${base} Spot`,
-      exchange: 'Binance',
-      pricePrecision: 4,
+      name: looksTokenized ? `${base} 美股代币` : `${base} Spot`,
+      exchange: looksTokenized ? 'Gate xStocks' : 'Crypto Spot',
+      pricePrecision: looksTokenized ? 2 : 4,
     };
   }
   return {

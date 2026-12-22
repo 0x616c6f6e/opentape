@@ -801,9 +801,35 @@ async function fetchOKXKlinesNormalized(symbol, interval, limit, proxyCfg) {
     .sort((a, b) => a.time - b.time);
 }
 
-async function fetchGateKlinesNormalized(symbol, interval, limit, proxyCfg) {
+const KNOWN_US_STOCK_BASES = new Set([
+  'NVDA', 'AAPL', 'MSFT', 'TSLA', 'AMZN', 'GOOGL', 'GOOG', 'META', 'AMD',
+  'SPY', 'QQQ', 'TQQQ', 'BABA', 'COIN', 'MSTR', 'HOOD', 'PLTR', 'CRCL',
+  'NFLX', 'AVGO', 'INTC', 'ORCL', 'ARM', 'MU', 'TSM', 'UBER', 'JPM',
+]);
+
+function isLikelyTokenizedStockSymbol(symbol) {
+  const clean = String(symbol || '').trim().toUpperCase();
+  if (!clean.endsWith('USDT')) return false;
+  const base = clean.slice(0, -4);
+  if (KNOWN_US_STOCK_BASES.has(base)) return true;
+  if (/(X|ON|G)$/.test(base)) {
+    const stem = base.replace(/(X|ON|G)$/, '');
+    if (KNOWN_US_STOCK_BASES.has(stem)) return true;
+  }
+  return false;
+}
+
+function getGatePairCandidates(symbol) {
   const { base, quote } = splitCryptoPair(symbol);
-  const pair = `${base}_${quote}`;
+  const candidates = [`${base}_${quote}`];
+  // If user typed NVDAUSDT or MSFTUSDT, also try xStocks (NVDAX_USDT), Ondo (MSFTON_USDT), Gate (NVDAG_USDT)
+  if (!/(X|ON|G)$/.test(base) && quote === 'USDT') {
+    candidates.push(`${base}X_${quote}`, `${base}ON_${quote}`, `${base}G_${quote}`);
+  }
+  return candidates;
+}
+
+async function fetchGateKlinesNormalized(symbol, interval, limit, proxyCfg) {
   const tfMap = {
     '1m': '1m',
     '5m': '5m',
@@ -815,29 +841,42 @@ async function fetchGateKlinesNormalized(symbol, interval, limit, proxyCfg) {
   };
   const tf = tfMap[interval] || '15m';
   const clampedLimit = Math.min(300, Math.max(10, Number(limit) || 300));
-  const text = await safeFetchText(
-    `https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=${encodeURIComponent(
-      pair
-    )}&interval=${encodeURIComponent(tf)}&limit=${clampedLimit}`,
-    { Accept: 'application/json' },
-    { retries: 0, proxyCfg, timeoutMs: 8000 }
-  );
-  const raw = JSON.parse(text || '[]');
-  if (!Array.isArray(raw) || raw.length === 0) {
-    throw new Error(`Gate.io 未找到 ${pair}`);
+  const candidates = getGatePairCandidates(symbol);
+  let lastErr = null;
+
+  for (const pair of candidates) {
+    try {
+      const text = await safeFetchText(
+        `https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=${encodeURIComponent(
+          pair
+        )}&interval=${encodeURIComponent(tf)}&limit=${clampedLimit}`,
+        { Accept: 'application/json' },
+        { retries: 0, proxyCfg, timeoutMs: 8000 }
+      );
+      const raw = JSON.parse(text || '[]');
+      if (!Array.isArray(raw) || raw.length === 0) {
+        throw new Error(`Gate.io 返回空 K 线 (${pair})`);
+      }
+      // Gate v4 candlesticks: [ts_sec, quote_vol, close, high, low, open, base_vol, window_closed]
+      const candles = raw
+        .map((row) => ({
+          time: Number(row[0]),
+          open: parseFloat(String(row[5])),
+          high: parseFloat(String(row[3])),
+          low: parseFloat(String(row[4])),
+          close: parseFloat(String(row[2])),
+          volume: parseFloat(String(row[6] ?? row[1] ?? 0)),
+        }))
+        .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close))
+        .sort((a, b) => a.time - b.time);
+      if (candles.length > 0) {
+        return { candles, resolvedPair: pair };
+      }
+    } catch (err) {
+      lastErr = err;
+    }
   }
-  // Gate v4 candlesticks: [ts_sec, quote_vol, close, high, low, open, base_vol, window_closed]
-  return raw
-    .map((row) => ({
-      time: Number(row[0]),
-      open: parseFloat(String(row[5])),
-      high: parseFloat(String(row[3])),
-      low: parseFloat(String(row[4])),
-      close: parseFloat(String(row[2])),
-      volume: parseFloat(String(row[6] ?? row[1] ?? 0)),
-    }))
-    .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close))
-    .sort((a, b) => a.time - b.time);
+  throw lastErr ?? new Error(`Gate.io 未找到 ${symbol}`);
 }
 
 async function fetchBybitKlinesNormalized(symbol, interval, limit, proxyCfg) {
@@ -878,23 +917,43 @@ async function fetchBybitKlinesNormalized(symbol, interval, limit, proxyCfg) {
 }
 
 async function fetchBinanceTickersNormalized(symbols, proxyCfg) {
-  const encoded = encodeURIComponent(JSON.stringify(symbols));
-  const text = await fetchBinanceViaServer(`/ticker/24hr?symbols=${encoded}`, proxyCfg);
-  const list = JSON.parse(text || '[]');
+  const candidates = symbols.filter((s) => !isLikelyTokenizedStockSymbol(s));
+  if (candidates.length === 0) return {};
+
+  const parseItem = (item) => ({
+    symbol: item.symbol,
+    price: parseFloat(item.lastPrice),
+    change24h: parseFloat(item.priceChange),
+    changePercent24h: parseFloat(item.priceChangePercent),
+    high24h: parseFloat(item.highPrice),
+    low24h: parseFloat(item.lowPrice),
+    volume24h: parseFloat(item.volume),
+    quoteVolume24h: parseFloat(item.quoteVolume),
+  });
+
   const map = {};
-  for (const item of list) {
-    map[item.symbol] = {
-      symbol: item.symbol,
-      price: parseFloat(item.lastPrice),
-      change24h: parseFloat(item.priceChange),
-      changePercent24h: parseFloat(item.priceChangePercent),
-      high24h: parseFloat(item.highPrice),
-      low24h: parseFloat(item.lowPrice),
-      volume24h: parseFloat(item.volume),
-      quoteVolume24h: parseFloat(item.quoteVolume),
-    };
+  try {
+    const encoded = encodeURIComponent(JSON.stringify(candidates));
+    const text = await fetchBinanceViaServer(`/ticker/24hr?symbols=${encoded}`, proxyCfg);
+    const list = JSON.parse(text || '[]');
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (item?.symbol) map[item.symbol] = parseItem(item);
+      }
+    }
+  } catch {
+    // If one unlisted symbol poisons Binance batch call, fall back to per-symbol fetches
+    await Promise.allSettled(
+      candidates.slice(0, 20).map(async (sym) => {
+        const text = await fetchBinanceViaServer(
+          `/ticker/24hr?symbol=${encodeURIComponent(sym)}`,
+          proxyCfg
+        );
+        const item = JSON.parse(text || '{}');
+        if (item?.symbol) map[item.symbol] = parseItem(item);
+      })
+    );
   }
-  if (Object.keys(map).length === 0) throw new Error('Binance 返回空行情');
   return map;
 }
 
@@ -938,30 +997,36 @@ async function fetchOKXTickersNormalized(symbols, proxyCfg) {
 
 async function fetchGateTickersNormalized(symbols, proxyCfg) {
   const map = {};
-  const tasks = symbols.slice(0, 25).map(async (sym) => {
-    const { base, quote } = splitCryptoPair(sym);
-    const pair = `${base}_${quote}`;
-    const text = await safeFetchText(
-      `https://api.gateio.ws/api/v4/spot/tickers?currency_pair=${encodeURIComponent(pair)}`,
-      { Accept: 'application/json' },
-      { retries: 0, proxyCfg, timeoutMs: 8000 }
-    );
-    const arr = JSON.parse(text || '[]');
-    const item = Array.isArray(arr) ? arr[0] : null;
-    if (!item || !item.last) return;
-    const price = parseFloat(item.last);
-    const pct = parseFloat(item.change_percentage) || 0;
-    const openApprox = pct !== -100 ? price / (1 + pct / 100) : price;
-    map[sym] = {
-      symbol: sym,
-      price,
-      change24h: price - openApprox,
-      changePercent24h: pct,
-      high24h: parseFloat(item.high_24h) || price,
-      low24h: parseFloat(item.low_24h) || price,
-      volume24h: parseFloat(item.base_volume) || 0,
-      quoteVolume24h: parseFloat(item.quote_volume) || 0,
-    };
+  const tasks = symbols.slice(0, 30).map(async (sym) => {
+    const candidates = getGatePairCandidates(sym);
+    for (const pair of candidates) {
+      try {
+        const text = await safeFetchText(
+          `https://api.gateio.ws/api/v4/spot/tickers?currency_pair=${encodeURIComponent(pair)}`,
+          { Accept: 'application/json' },
+          { retries: 0, proxyCfg, timeoutMs: 8000 }
+        );
+        const arr = JSON.parse(text || '[]');
+        const item = Array.isArray(arr) ? arr[0] : null;
+        if (!item || !item.last) continue;
+        const price = parseFloat(item.last);
+        const pct = parseFloat(item.change_percentage) || 0;
+        const openApprox = pct !== -100 ? price / (1 + pct / 100) : price;
+        map[sym] = {
+          symbol: sym,
+          price,
+          change24h: price - openApprox,
+          changePercent24h: pct,
+          high24h: parseFloat(item.high_24h) || price,
+          low24h: parseFloat(item.low_24h) || price,
+          volume24h: parseFloat(item.base_volume) || 0,
+          quoteVolume24h: parseFloat(item.quote_volume) || 0,
+        };
+        break;
+      } catch {
+        // try next suffix candidate (e.g. X / ON / G)
+      }
+    }
   });
   await Promise.allSettled(tasks);
   if (Object.keys(map).length === 0) throw new Error('Gate.io 行情获取失败');
@@ -1001,13 +1066,16 @@ async function fetchBybitTickersNormalized(symbols, proxyCfg) {
   return map;
 }
 
-function getCryptoProviderOrder(preferred) {
-  const all = ['okx', 'gate', 'binance', 'bybit'];
+function getCryptoProviderOrder(preferred, symbolHint = '') {
+  const all = ['gate', 'okx', 'binance', 'bybit'];
   if (preferred && all.includes(preferred)) {
     return [preferred, ...all.filter((p) => p !== preferred)];
   }
-  // auto: OKX & Gate are widely accessible without geo-blocks, followed by Binance & Bybit
-  return ['binance', 'okx', 'gate', 'bybit'];
+  // Tokenized US stocks (*XUSDT / *ONUSDT / NVDAUSDT etc.) are primarily listed on Gate.io
+  if (symbolHint && isLikelyTokenizedStockSymbol(symbolHint)) {
+    return ['gate', 'bybit', 'okx', 'binance'];
+  }
+  return ['binance', 'gate', 'okx', 'bybit'];
 }
 
 export async function fetchMarketCandlesForVault(market, symbol, timeframe, vault) {
@@ -1017,13 +1085,16 @@ export async function fetchMarketCandlesForVault(market, symbol, timeframe, vaul
 
   if (market === 'crypto') {
     const preferred = String(vault?.preferences?.cryptoProvider || 'auto').trim().toLowerCase();
-    const order = getCryptoProviderOrder(preferred);
+    const order = getCryptoProviderOrder(preferred, sym);
     const errors = [];
     for (const p of order) {
       try {
+        if (p === 'gate') {
+          const g = await fetchGateKlinesNormalized(sym, tf, 150, userProxy);
+          return { candles: g.candles, provider: p, resolvedPair: g.resolvedPair };
+        }
         let candles;
         if (p === 'okx') candles = await fetchOKXKlinesNormalized(sym, tf, 150, userProxy);
-        else if (p === 'gate') candles = await fetchGateKlinesNormalized(sym, tf, 150, userProxy);
         else if (p === 'bybit') candles = await fetchBybitKlinesNormalized(sym, tf, 150, userProxy);
         else candles = await fetchBinanceKlinesNormalized(sym, tf, 150, userProxy);
         return { candles, provider: p };
@@ -2186,7 +2257,7 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
       return true;
     }
 
-    // Multi-exchange Crypto REST proxy (OKX / Gate.io / Binance / Bybit with automatic failover)
+    // Multi-exchange Crypto REST proxy (Gate.io xStocks/Ondo + OKX + Binance + Bybit with automatic failover)
     if (parsed.pathname === '/api/crypto/klines') {
       const symbol = (parsed.searchParams.get('symbol') ?? '').trim().toUpperCase();
       const interval = (parsed.searchParams.get('interval') ?? '15m').trim();
@@ -2197,15 +2268,18 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
         return true;
       }
 
-      const order = getCryptoProviderOrder(preferred);
+      const order = getCryptoProviderOrder(preferred, symbol);
       const errors = [];
       for (const p of order) {
         try {
+          if (p === 'gate') {
+            const g = await fetchGateKlinesNormalized(symbol, interval, limit, userProxy);
+            sendJson(200, { candles: g.candles, provider: p, resolvedPair: g.resolvedPair });
+            return true;
+          }
           let candles;
           if (p === 'okx') {
             candles = await fetchOKXKlinesNormalized(symbol, interval, limit, userProxy);
-          } else if (p === 'gate') {
-            candles = await fetchGateKlinesNormalized(symbol, interval, limit, userProxy);
           } else if (p === 'bybit') {
             candles = await fetchBybitKlinesNormalized(symbol, interval, limit, userProxy);
           } else {
@@ -2217,7 +2291,7 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
           errors.push(`${p}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      sendJson(502, { error: `加密货币 K 线获取失败（${errors.join(' | ')}）` });
+      sendJson(502, { error: `加密货币 / 美股代币 K 线获取失败（${errors.join(' | ')}）` });
       return true;
     }
 
@@ -2234,24 +2308,39 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
         .filter(Boolean);
 
       const order = getCryptoProviderOrder(preferred);
+      const merged = {};
+      let remaining = [...list];
+      let primaryProvider = null;
       const errors = [];
+
+      // Query providers sequentially, filling in missing symbols (e.g. Binance for BTC/ETH + Gate for NVDAX/TSLAX)
       for (const p of order) {
+        if (remaining.length === 0) break;
         try {
-          let tickers;
+          let batch = {};
           if (p === 'okx') {
-            tickers = await fetchOKXTickersNormalized(list, userProxy);
+            batch = await fetchOKXTickersNormalized(remaining, userProxy);
           } else if (p === 'gate') {
-            tickers = await fetchGateTickersNormalized(list, userProxy);
+            batch = await fetchGateTickersNormalized(remaining, userProxy);
           } else if (p === 'bybit') {
-            tickers = await fetchBybitTickersNormalized(list, userProxy);
+            batch = await fetchBybitTickersNormalized(remaining, userProxy);
           } else {
-            tickers = await fetchBinanceTickersNormalized(list, userProxy);
+            batch = await fetchBinanceTickersNormalized(remaining, userProxy);
           }
-          sendJson(200, { tickers, provider: p });
-          return true;
+          const foundKeys = Object.keys(batch);
+          if (foundKeys.length > 0) {
+            if (!primaryProvider) primaryProvider = p;
+            Object.assign(merged, batch);
+            remaining = remaining.filter((sym) => !merged[sym]);
+          }
         } catch (err) {
           errors.push(`${p}: ${err instanceof Error ? err.message : String(err)}`);
         }
+      }
+
+      if (Object.keys(merged).length > 0) {
+        sendJson(200, { tickers: merged, provider: primaryProvider || order[0] });
+        return true;
       }
       sendJson(502, { error: `加密货币行情获取失败（${errors.join(' | ')}）` });
       return true;

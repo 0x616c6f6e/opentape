@@ -849,32 +849,42 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
           });
         }
 
-        unsubscribe = subscribeCryptoKline(symbol, timeframe, result.provider, {
-          onOpen: (mode) => {
-            if (cancelled) return;
-            setConnectionStatus('live');
-            setActiveProviderLabel(mode === 'ws' ? `${exLabel} 实时 WS` : `${exLabel} 实时轮询`);
+        unsubscribe = subscribeCryptoKline(
+          symbol,
+          timeframe,
+          result.provider,
+          {
+            onOpen: (mode) => {
+              if (cancelled) return;
+              setConnectionStatus('live');
+              setActiveProviderLabel(
+                mode === 'ws'
+                  ? `${exLabel}${result.resolvedPair ? ` (${result.resolvedPair})` : ''} 实时 WS`
+                  : `${exLabel} 实时轮询`
+              );
+            },
+            onCandle: (tickCandle) => {
+              if (cancelled) return;
+              chartRef.current?.updateRealtimeCandle(tickCandle);
+              setConnectionStatus('live');
+              setTickers((prev) => {
+                const existing = prev[symbol];
+                if (!existing) return prev;
+                return {
+                  ...prev,
+                  [symbol]: {
+                    ...existing,
+                    price: tickCandle.close,
+                  },
+                };
+              });
+            },
+            onError: () => {
+              if (!cancelled) setConnectionStatus('reconnecting');
+            },
           },
-          onCandle: (tickCandle) => {
-            if (cancelled) return;
-            chartRef.current?.updateRealtimeCandle(tickCandle);
-            setConnectionStatus('live');
-            setTickers((prev) => {
-              const existing = prev[symbol];
-              if (!existing) return prev;
-              return {
-                ...prev,
-                [symbol]: {
-                  ...existing,
-                  price: tickCandle.close,
-                },
-              };
-            });
-          },
-          onError: () => {
-            if (!cancelled) setConnectionStatus('reconnecting');
-          },
-        });
+          result.resolvedPair
+        );
       } catch (err) {
         if (cancelled) return;
         setCandles([]);

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Plus, Search, X, Zap } from 'lucide-react';
 import {
+  DEFAULT_CN_SYMBOLS,
   DEFAULT_CRYPTO_SYMBOLS,
   DEFAULT_US_SYMBOLS,
   formatPrice,
@@ -63,6 +64,17 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
     return Array.from(map.values());
   }, [customSymbols, removedSet]);
 
+  const cnSymbols = useMemo(() => {
+    const map = new Map<string, SymbolInfo>();
+    for (const s of DEFAULT_CN_SYMBOLS) {
+      if (!removedSet.has(`cn:${s.symbol}`)) map.set(s.symbol, s);
+    }
+    for (const s of customSymbols) {
+      if (s.market === 'cn' && !removedSet.has(`cn:${s.symbol}`)) map.set(s.symbol, s);
+    }
+    return Array.from(map.values());
+  }, [customSymbols, removedSet]);
+
   const cryptoSymbols = useMemo(() => {
     const map = new Map<string, SymbolInfo>();
     for (const s of DEFAULT_CRYPTO_SYMBOLS) {
@@ -83,11 +95,16 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
 
   const q = query.trim().toLowerCase();
   const filteredUs = useMemo(
-    () => (filter === 'crypto' ? [] : usSymbols.filter((s) => matchesQuery(s, q))),
+    () => (filter !== 'all' && filter !== 'us' ? [] : usSymbols.filter((s) => matchesQuery(s, q))),
     [filter, usSymbols, q]
   );
+  const filteredCn = useMemo(
+    () => (filter !== 'all' && filter !== 'cn' ? [] : cnSymbols.filter((s) => matchesQuery(s, q))),
+    [filter, cnSymbols, q]
+  );
   const filteredCrypto = useMemo(
-    () => (filter === 'us' ? [] : cryptoSymbols.filter((s) => matchesQuery(s, q))),
+    () =>
+      filter !== 'all' && filter !== 'crypto' ? [] : cryptoSymbols.filter((s) => matchesQuery(s, q)),
     [filter, cryptoSymbols, q]
   );
 
@@ -129,7 +146,7 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
           <span className="tv-wl-pair">
             {item.displayCode}
             <span className={`tv-badge-market mini ${item.market}`}>
-              {item.market === 'us' ? '美股' : '加密'}
+              {item.market === 'us' ? '美股' : item.market === 'cn' ? 'A股' : '加密'}
             </span>
           </span>
           <span className="tv-wl-name">
@@ -193,6 +210,12 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
               美股
             </button>
             <button
+              className={`tv-wl-chip ${filter === 'cn' ? 'active' : ''}`}
+              onClick={() => setFilter('cn')}
+            >
+              A股
+            </button>
+            <button
               className={`tv-wl-chip ${filter === 'crypto' ? 'active' : ''}`}
               onClick={() => setFilter('crypto')}
             >
@@ -227,13 +250,13 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
             className="tv-wl-search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="筛选美股 / 加密货币..."
+            placeholder="筛选美股 / A股 / 加密货币..."
           />
         </div>
         <button
           className="tv-jev-scan-btn"
           disabled={jevScanning}
-          onClick={() => onScanRegimes([...filteredUs, ...filteredCrypto])}
+          onClick={() => onScanRegimes([...filteredUs, ...filteredCn, ...filteredCrypto])}
           title={
             jevConfigured
               ? '使用 Jev 毫秒级并发扫描当前自选池盘面状态'
@@ -261,6 +284,15 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
           </>
         )}
 
+        {filteredCn.length > 0 && (
+          <>
+            {filter === 'all' && (
+              <div className="tv-wl-section">A股 · CHINA A-SHARES ({filteredCn.length})</div>
+            )}
+            {filteredCn.map(renderRow)}
+          </>
+        )}
+
         {filteredCrypto.length > 0 && (
           <>
             {filter === 'all' && (
@@ -270,7 +302,7 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
           </>
         )}
 
-        {filteredUs.length === 0 && filteredCrypto.length === 0 && (
+        {filteredUs.length === 0 && filteredCn.length === 0 && filteredCrypto.length === 0 && (
           <div style={{ padding: '20px 12px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: 12 }}>
             <div>无匹配标的，按 Ctrl+K 可搜索全市场任意代码</div>
             {removedKeys.length > 0 && onRestoreDefaults && (
@@ -302,7 +334,7 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
             >
               <span>{activeInfo.displayCode}</span>
               <span className={`tv-badge-market mini ${activeMarket}`}>
-                {activeMarket === 'us' ? '美股' : '加密'}
+                {activeMarket === 'us' ? '美股' : activeMarket === 'cn' ? 'A股' : '加密'}
               </span>
             </div>
             <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
@@ -319,7 +351,7 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
 
         <div className={`tv-detail-price tabular-nums ${isUp ? 'text-up' : 'text-down'}`}>
           {activeTicker
-            ? `${activeMarket === 'us' ? '$' : ''}${formatPrice(
+            ? `${activeMarket === 'us' ? '$' : activeMarket === 'cn' ? '¥' : ''}${formatPrice(
                 activeTicker.price,
                 activeInfo.pricePrecision
               )}`
@@ -331,7 +363,7 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
             <div className="tv-range-bar-wrap">
               <div className="tv-range-bar-labels tabular-nums">
                 <span>低 {formatPrice(activeTicker.low24h, activeInfo.pricePrecision)}</span>
-                <span>{activeMarket === 'us' ? '日内区间' : '24h 区间'}</span>
+                <span>{activeMarket === 'crypto' ? '24h 区间' : '日内区间'}</span>
                 <span>高 {formatPrice(activeTicker.high24h, activeInfo.pricePrecision)}</span>
               </div>
               <div className="tv-range-track">
@@ -343,15 +375,22 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
             <div className="tv-detail-grid tabular-nums">
               <div className="tv-stat-box">
                 <span className="tv-stat-label">
-                  {activeMarket === 'us' ? '成交量 (股)' : '24h 成交量'}
+                  {activeMarket === 'crypto' ? '24h 成交量' : '成交量 (股)'}
                 </span>
                 <span className="tv-stat-val">{formatVolume(activeTicker.volume24h)}</span>
               </div>
               <div className="tv-stat-box">
                 <span className="tv-stat-label">
-                  {activeMarket === 'us' ? '成交额 (USD)' : '24h 成交额 (USDT)'}
+                  {activeMarket === 'us'
+                    ? '成交额 (USD)'
+                    : activeMarket === 'cn'
+                    ? '成交额 (CNY)'
+                    : '24h 成交额 (USDT)'}
                 </span>
-                <span className="tv-stat-val">${formatVolume(activeTicker.quoteVolume24h)}</span>
+                <span className="tv-stat-val">
+                  {activeMarket === 'cn' ? '¥' : '$'}
+                  {formatVolume(activeTicker.quoteVolume24h)}
+                </span>
               </div>
             </div>
           </>

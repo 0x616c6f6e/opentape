@@ -318,8 +318,8 @@ function generateRawSignals(
 }
 
 function barsPerYear(timeframe: Timeframe, market: MarketType): number {
-  const tradingHoursPerDay = market === 'crypto' ? 24 : 6.5;
-  const tradingDaysPerYear = market === 'crypto' ? 365 : 252;
+  const tradingHoursPerDay = market === 'crypto' ? 24 : market === 'cn' ? 4 : 6.5;
+  const tradingDaysPerYear = market === 'crypto' ? 365 : market === 'cn' ? 244 : 252;
   const map: Record<Timeframe, number> = {
     '1m': tradingDaysPerYear * tradingHoursPerDay * 60,
     '5m': tradingDaysPerYear * tradingHoursPerDay * 12,

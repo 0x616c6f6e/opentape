@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Plus, Search, X } from 'lucide-react';
 import {
+  DEFAULT_CN_SYMBOLS,
   DEFAULT_CRYPTO_SYMBOLS,
   DEFAULT_US_SYMBOLS,
   formatPrice,
   MarketType,
+  normalizeCNCode,
   SymbolInfo,
   TickerData,
   TOKENIZED_US_SYMBOLS,
 } from '../types/market';
+import { searchCNStocks } from '../services/cnStockService';
 
 type SearchTab = 'all' | MarketType | 'tokenized';
 export type SymbolSearchMode = 'switch' | 'add';
@@ -39,6 +42,7 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
   const [tab, setTab] = useState<SearchTab>('all');
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [remoteCnMatches, setRemoteCnMatches] = useState<SymbolInfo[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -46,20 +50,53 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
       setTab('all');
       setQuery('');
       setSelectedIdx(0);
+      setRemoteCnMatches([]);
       window.setTimeout(() => inputRef.current?.focus(), 20);
     }
   }, [open]);
+
+  // Live A-share fuzzy search (supports Chinese name, pinyin, or 6-digit code)
+  useEffect(() => {
+    if (!open || (tab !== 'all' && tab !== 'cn')) {
+      setRemoteCnMatches([]);
+      return;
+    }
+    const q = query.trim();
+    if (!q) {
+      setRemoteCnMatches([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      searchCNStocks(q)
+        .then((list) => {
+          if (!cancelled) setRemoteCnMatches(list);
+        })
+        .catch(() => {});
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, query, tab]);
 
   const items = useMemo<SymbolInfo[]>(() => {
     const q = query.trim().toUpperCase();
     const baseList =
       tab === 'us'
         ? DEFAULT_US_SYMBOLS
+        : tab === 'cn'
+        ? DEFAULT_CN_SYMBOLS
         : tab === 'crypto'
         ? DEFAULT_CRYPTO_SYMBOLS
         : tab === 'tokenized'
         ? TOKENIZED_US_SYMBOLS
-        : [...DEFAULT_US_SYMBOLS, ...TOKENIZED_US_SYMBOLS, ...DEFAULT_CRYPTO_SYMBOLS];
+        : [
+            ...DEFAULT_US_SYMBOLS,
+            ...DEFAULT_CN_SYMBOLS,
+            ...TOKENIZED_US_SYMBOLS,
+            ...DEFAULT_CRYPTO_SYMBOLS,
+          ];
 
     const filtered = baseList.filter(
       (s) =>
@@ -70,12 +107,38 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
         s.exchange.toUpperCase().includes(q)
     );
 
+    // Merge live Sina A-share fuzzy matches (Chinese name / pinyin / code)
+    if (tab === 'all' || tab === 'cn') {
+      for (const item of remoteCnMatches) {
+        if (!filtered.some((s) => s.market === 'cn' && s.symbol === item.symbol)) {
+          filtered.unshift(item);
+        }
+      }
+    }
+
     if (q.length >= 1) {
       const cleanUs = q.replace(/[^A-Z0-9.-]/g, '');
       const cleanCrypto = q.replace(/[^A-Z0-9]/g, '');
       const normalizedCrypto = cleanCrypto.endsWith('USDT') ? cleanCrypto : `${cleanCrypto}USDT`;
+      const isCnCode = /^(SH|SZ|BJ)?\d{6}$/.test(cleanCrypto);
 
-      if ((tab === 'all' || tab === 'us') && cleanUs && !cleanUs.endsWith('USDT')) {
+      if ((tab === 'all' || tab === 'cn') && isCnCode) {
+        const cnSym = normalizeCNCode(cleanCrypto);
+        const digits = cnSym.replace(/^(SH|SZ|BJ)/, '');
+        if (!filtered.some((s) => s.market === 'cn' && s.symbol === cnSym)) {
+          filtered.unshift({
+            symbol: cnSym,
+            market: 'cn',
+            displayCode: digits,
+            quoteAsset: 'CNY',
+            name: `加载 A 股 ${digits}`,
+            exchange: cnSym.startsWith('SH') ? '上交所' : cnSym.startsWith('BJ') ? '北交所' : '深交所',
+            pricePrecision: 2,
+          });
+        }
+      }
+
+      if ((tab === 'all' || tab === 'us') && cleanUs && !cleanUs.endsWith('USDT') && !isCnCode) {
         if (!filtered.some((s) => s.market === 'us' && s.symbol === cleanUs)) {
           filtered.push({
             symbol: cleanUs,
@@ -89,7 +152,7 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
         }
       }
 
-      if ((tab === 'all' || tab === 'tokenized') && cleanCrypto.length >= 2) {
+      if ((tab === 'all' || tab === 'tokenized') && cleanCrypto.length >= 2 && !isCnCode) {
         const stem = cleanCrypto.replace(/USDT$/, '').replace(/(X|ON|G)$/, '');
         const xSym = `${stem}XUSDT`;
         if (stem.length >= 2 && !filtered.some((s) => s.market === 'crypto' && s.symbol === xSym)) {
@@ -105,7 +168,7 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
         }
       }
 
-      if ((tab === 'all' || tab === 'crypto') && cleanCrypto.length >= 2) {
+      if ((tab === 'all' || tab === 'crypto') && cleanCrypto.length >= 2 && !isCnCode) {
         if (!filtered.some((s) => s.market === 'crypto' && s.symbol === normalizedCrypto)) {
           filtered.push({
             symbol: normalizedCrypto,
@@ -121,7 +184,7 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
     }
 
     return filtered;
-  }, [query, tab]);
+  }, [query, remoteCnMatches, tab]);
 
   useEffect(() => {
     setSelectedIdx(0);
@@ -167,8 +230,8 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
             onChange={(e) => setQuery(e.target.value)}
             placeholder={
               mode === 'add'
-                ? '输入任意美股或加密货币代码添加到自选（如 AAPL、PLTR、BTC、SOL）...'
-                : '搜索任意美股或加密货币（如 NVDA、PLTR、BTC、ETH）...'
+                ? '输入美股、A股中文/代码或加密代码添加自选（如 茅台、600519、NVDA、BTC）...'
+                : '搜索美股、A股（支持中文/拼音/6位代码）或加密货币...'
             }
           />
           <button className="tv-btn tv-btn-icon" onClick={onClose} title="关闭 (Esc)">
@@ -188,6 +251,12 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
             onClick={() => setTab('us')}
           >
             美股（US）
+          </button>
+          <button
+            className={`tv-modal-tab ${tab === 'cn' ? 'active' : ''}`}
+            onClick={() => setTab('cn')}
+          >
+            A股（沪深京）
           </button>
           <button
             className={`tv-modal-tab ${tab === 'tokenized' ? 'active' : ''}`}
@@ -236,7 +305,7 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
                   >
                     <span>{item.displayCode}</span>
                     <span className={`tv-badge-market mini ${item.market}`}>
-                      {item.market === 'us' ? '美股' : '加密'}
+                      {item.market === 'us' ? '美股' : item.market === 'cn' ? 'A股' : '加密'}
                     </span>
                   </span>
                   <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
@@ -251,7 +320,7 @@ export const SymbolSearchModal: React.FC<SymbolSearchModalProps> = ({
                       style={{ display: 'flex', alignItems: 'center', gap: 10 }}
                     >
                       <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                        {item.market === 'us' ? '$' : ''}
+                        {item.market === 'us' ? '$' : item.market === 'cn' ? '¥' : ''}
                         {formatPrice(t.price, item.pricePrecision)}
                       </span>
                       <span className={`tv-wl-chg ${up ? 'bg-up' : 'bg-down'}`}>

@@ -201,7 +201,9 @@ export async function analyzeNewsWithAI(
         { role: 'system', content: zhSystem },
         {
           role: 'user',
-          content: `标的：${article.symbol} (${article.market === 'us' ? '美股' : '加密货币'})\n来源：${article.source}\n标题：${article.title}\n摘要：${article.summary || '无'}`,
+          content: `标的：${article.symbol} (${
+            article.market === 'us' ? '美股' : article.market === 'cn' ? 'A股' : '加密货币'
+          })\n来源：${article.source}\n标题：${article.title}\n摘要：${article.summary || '无'}`,
         },
       ],
       {
@@ -236,7 +238,9 @@ export async function analyzeNewsWithAI(
   "reason": "Concise market-impact rationale focusing on expectations vs reality, valuation, guidance, or liquidity (max 35 words)"
 }`;
 
-  const enUser = `Asset: ${article.symbol} (${article.market === 'us' ? 'US Equity' : 'Crypto Spot'})
+  const enUser = `Asset: ${article.symbol} (${
+    article.market === 'us' ? 'US Equity' : article.market === 'cn' ? 'China A-Share' : 'Crypto Spot'
+  })
 Source: ${article.source}
 Headline: ${article.title}
 Summary: ${article.summary || 'N/A'}`;
@@ -383,7 +387,9 @@ export function buildMarketContextSnapshot(params: {
       : 'No recent target-specific news headlines.';
 
   return `=== LIVE MARKET SNAPSHOT (FACTUAL DATA) ===
-Asset: ${info.displayCode} (${info.name} | ${info.exchange} | ${market === 'us' ? 'US Equity' : 'Crypto Spot'})
+Asset: ${info.displayCode} (${info.name} | ${info.exchange} | ${
+    market === 'us' ? 'US Equity' : market === 'cn' ? 'China A-Share' : 'Crypto Spot'
+  })
 Timeframe: ${timeframe.toUpperCase()}
 Latest Close: ${formatPrice(last.close, p)}${
     ticker

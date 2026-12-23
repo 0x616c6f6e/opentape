@@ -25,6 +25,7 @@ import {
   Candle,
   ChartType,
   ConnectionStatus,
+  DEFAULT_CN_SYMBOLS,
   DEFAULT_CRYPTO_SYMBOLS,
   DEFAULT_US_SYMBOLS,
   DrawingItem,
@@ -63,6 +64,11 @@ import {
   subscribeFinnhubTrades,
   subscribeUSStockPolling,
 } from './services/usStockService';
+import {
+  fetchCNStockKlines,
+  fetchCNStockTickers,
+  subscribeCNStockPolling,
+} from './services/cnStockService';
 import { TopToolbar } from './components/TopToolbar';
 import { LeftToolbar } from './components/LeftToolbar';
 import {
@@ -817,6 +823,71 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         return;
       }
 
+      if (market === 'cn') {
+        try {
+          const result = await fetchCNStockKlines(symbol, timeframe);
+          if (cancelled) return;
+
+          setCandles(result.candles);
+          setLoading(false);
+          setConnectionStatus('live');
+          setActiveProviderLabel(result.provider === 'sina' ? '新浪 A 股' : '腾讯 A 股');
+
+          if (result.ticker) {
+            setTickers((prev) => ({
+              ...prev,
+              [symbol]: {
+                ...(prev[symbol] ?? result.ticker!),
+                ...result.ticker!,
+              },
+            }));
+          }
+
+          const last = result.candles[result.candles.length - 1];
+          activeLastCandleRef.current = last ? { ...last } : null;
+          if (last) {
+            unsubscribe = subscribeCNStockPolling(
+              symbol,
+              timeframe,
+              last,
+              settings.usRefreshSeconds,
+              {
+                onCandle: (tickCandle) => {
+                  if (cancelled) return;
+                  activeLastCandleRef.current = tickCandle;
+                  chartRef.current?.updateRealtimeCandle(tickCandle);
+                  setConnectionStatus('live');
+                  setTickers((prev) => {
+                    const existing = prev[symbol];
+                    if (!existing) return prev;
+                    return {
+                      ...prev,
+                      [symbol]: {
+                        ...existing,
+                        price: tickCandle.close,
+                        high24h: Math.max(existing.high24h, tickCandle.high),
+                        low24h: Math.min(existing.low24h, tickCandle.low),
+                      },
+                    };
+                  });
+                },
+                onTicker: (freshTicker) => {
+                  if (cancelled) return;
+                  setTickers((prev) => ({ ...prev, [symbol]: freshTicker }));
+                },
+              }
+            );
+          }
+        } catch (err) {
+          if (cancelled) return;
+          setCandles([]);
+          setLoading(false);
+          setConnectionStatus('error');
+          setErrorMessage(err instanceof Error ? err.message : '无法连接到 A 股行情接口');
+        }
+        return;
+      }
+
       // Crypto via multi-exchange REST (OKX / Gate.io / Binance / Bybit + failover) & WebSocket
       try {
         const result = await fetchCryptoKlines(symbol, timeframe, 300, settings.cryptoProvider);
@@ -944,6 +1015,18 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         s.market === 'us' &&
         !removedSet.has(`us:${s.symbol}`) &&
         !DEFAULT_US_SYMBOLS.some((b) => b.symbol === s.symbol)
+    );
+    return [...defaults, ...extras];
+  }, [mergedCustomSymbols, removedWatchlistKeys]);
+
+  const allCnSymbols = useMemo(() => {
+    const removedSet = new Set(removedWatchlistKeys);
+    const defaults = DEFAULT_CN_SYMBOLS.filter((s) => !removedSet.has(`cn:${s.symbol}`));
+    const extras = mergedCustomSymbols.filter(
+      (s) =>
+        s.market === 'cn' &&
+        !removedSet.has(`cn:${s.symbol}`) &&
+        !DEFAULT_CN_SYMBOLS.some((b) => b.symbol === s.symbol)
     );
     return [...defaults, ...extras];
   }, [mergedCustomSymbols, removedWatchlistKeys]);
@@ -1080,6 +1163,33 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
     });
   }, [allUsSymbols, settings.finnhubKey]);
 
+  // Unified Watchlist live quotes: China A-Shares
+  useEffect(() => {
+    if (!vaultReady || allCnSymbols.length === 0) return;
+    let cancelled = false;
+
+    const pullCNWatchlist = async () => {
+      try {
+        const { tickers: fresh } = await fetchCNStockTickers(allCnSymbols);
+        if (!cancelled) {
+          setTickers((prev) => ({ ...prev, ...fresh }));
+        }
+      } catch {
+        // Keep existing quotes on transient failure
+      }
+    };
+
+    pullCNWatchlist();
+    const intervalMs = Math.max(10, settings.usRefreshSeconds || 15) * 1000;
+    const timer =
+      settings.usRefreshSeconds > 0 ? window.setInterval(pullCNWatchlist, intervalMs) : null;
+
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [vaultReady, vaultVersion, allCnSymbols, settings.usRefreshSeconds, reloadNonce]);
+
   // Unified Watchlist live quotes: Crypto (OKX / Gate.io / Binance / Bybit)
   useEffect(() => {
     if (!vaultReady || allCryptoSymbols.length === 0) return;
@@ -1131,9 +1241,10 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
   const watchlistKeySet = useMemo(() => {
     const set = new Set<string>();
     for (const s of allUsSymbols) set.add(`us:${s.symbol}`);
+    for (const s of allCnSymbols) set.add(`cn:${s.symbol}`);
     for (const s of allCryptoSymbols) set.add(`crypto:${s.symbol}`);
     return set;
-  }, [allUsSymbols, allCryptoSymbols]);
+  }, [allUsSymbols, allCnSymbols, allCryptoSymbols]);
 
   const handleSelectSymbol = useCallback((nextSym: string, targetMarket: MarketType) => {
     const normalized = nextSym.toUpperCase();
@@ -1145,7 +1256,12 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
       const normalized = nextSym.toUpperCase();
       const key = `${targetMarket}:${normalized}`;
       const info = getSymbolInfo(normalized, targetMarket);
-      const defaults = targetMarket === 'us' ? DEFAULT_US_SYMBOLS : DEFAULT_CRYPTO_SYMBOLS;
+      const defaults =
+        targetMarket === 'us'
+          ? DEFAULT_US_SYMBOLS
+          : targetMarket === 'cn'
+          ? DEFAULT_CN_SYMBOLS
+          : DEFAULT_CRYPTO_SYMBOLS;
       const isDefault = defaults.some((s) => s.symbol === normalized);
 
       const nextRemoved = removedWatchlistKeys.filter((k) => k !== key);
@@ -1175,7 +1291,12 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
   const handleRemoveFromWatchlist = useCallback(
     (item: SymbolInfo) => {
       const key = `${item.market}:${item.symbol}`;
-      const defaults = item.market === 'us' ? DEFAULT_US_SYMBOLS : DEFAULT_CRYPTO_SYMBOLS;
+      const defaults =
+        item.market === 'us'
+          ? DEFAULT_US_SYMBOLS
+          : item.market === 'cn'
+          ? DEFAULT_CN_SYMBOLS
+          : DEFAULT_CRYPTO_SYMBOLS;
       const isDefault = defaults.some((s) => s.symbol === item.symbol);
 
       setCustomSymbols((prev) =>

@@ -1,9 +1,10 @@
+import { MarketType } from '../types/market';
 import { WebhookFormat } from '../types/settings';
 
 export interface WebhookSignalPayload {
   type: 'ai_news' | 'jev_news' | 'price_alert';
   symbol: string;
-  market: 'us' | 'crypto';
+  market: MarketType;
   sentiment: 'bullish' | 'bearish' | 'neutral';
   impactScore?: number;
   novelty?: string;

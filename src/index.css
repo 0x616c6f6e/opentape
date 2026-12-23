@@ -3371,3 +3371,8 @@ body,
     grid-template-columns: 1fr;
   }
 }
+
+.tv-badge-market.cn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
+}

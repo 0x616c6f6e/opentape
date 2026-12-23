@@ -1078,10 +1078,306 @@ function getCryptoProviderOrder(preferred, symbolHint = '') {
   return ['binance', 'gate', 'okx', 'bybit'];
 }
 
+async function safeFetchBuffer(url, headers = {}, options = {}) {
+  const { timeoutMs = 9000, proxyCfg = null } = options;
+  if (proxyCfg?.enabled && proxyCfg.url) {
+    // Fallback to text buffer if proxy enabled
+    const txt = await safeFetchText(url, headers, options);
+    return Buffer.from(txt, 'utf8');
+  }
+  const res = await fetch(url, {
+    headers: { 'User-Agent': BROWSER_UA, ...headers },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+function normalizeAShareCode(raw) {
+  const clean = String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\.(SH|SZ|BJ|SS)$/i, (m) => {
+      const sfx = m.slice(1).toUpperCase();
+      return sfx === 'SS' ? '' : '';
+    });
+  if (/^(SH|SZ|BJ)\d{6}$/.test(clean)) return clean;
+  const digits = clean.replace(/[^0-9]/g, '');
+  if (digits.length === 6) {
+    if (/^(6|5|9|000001$|000300$|000016$|000905$)/.test(digits)) {
+      // Note: bare 000001 defaults to SZ000001 (Ping An Bank) unless prefixed SH000001
+      if (/^(6|5|9)/.test(digits)) return `SH${digits}`;
+    }
+    if (/^(4|8|92)/.test(digits)) return `BJ${digits}`;
+    return `SZ${digits}`;
+  }
+  return clean;
+}
+
+function cnWallClockToUnix(dateStr) {
+  // Parses "YYYYMMDDHHMM" or "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DD" in Asia/Shanghai (fixed UTC+8)
+  const s = String(dateStr || '').trim();
+  let m = s.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})$/);
+  if (m) {
+    return Math.floor(
+      Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), 0) / 1000
+    ) - 8 * 3600;
+  }
+  m = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (m) {
+    return Math.floor(
+      Date.UTC(
+        Number(m[1]),
+        Number(m[2]) - 1,
+        Number(m[3]),
+        Number(m[4]),
+        Number(m[5]),
+        Number(m[6] || 0)
+      ) / 1000
+    ) - 8 * 3600;
+  }
+  m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) {
+    return Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 1000);
+  }
+  return NaN;
+}
+
+function aggregateCandles4h(candles) {
+  if (!Array.isArray(candles) || candles.length === 0) return [];
+  const buckets = new Map();
+  for (const c of candles) {
+    // Group by 4-hour UTC+8 aligned block (2 bars per A-share 4h trading day)
+    const shDay = Math.floor((c.time + 8 * 3600) / 86400);
+    const key = shDay * 86400 - 8 * 3600 + 9 * 3600 + 30 * 60;
+    const prev = buckets.get(key);
+    if (!prev) {
+      buckets.set(key, { ...c, time: key });
+    } else {
+      prev.high = Math.max(prev.high, c.high);
+      prev.low = Math.min(prev.low, c.low);
+      prev.close = c.close;
+      prev.volume += c.volume;
+    }
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
+}
+
+async function fetchTencentCNQuotes(symbols, proxyCfg) {
+  const normalized = symbols.map(normalizeAShareCode).filter(Boolean);
+  if (normalized.length === 0) return {};
+  const query = normalized.map((s) => s.toLowerCase()).join(',');
+  const url = `https://qt.gtimg.cn/q=${query}`;
+  const buf = await safeFetchBuffer(url, { Referer: 'https://gu.qq.com/' }, { proxyCfg, timeoutMs: 8000 });
+  const text = new TextDecoder('gbk').decode(buf);
+
+  const tickers = {};
+  for (const line of text.split(';')) {
+    const m = line.match(/v_((?:sh|sz|bj)\d{6})="([^"]*)"/i);
+    if (!m) continue;
+    const sym = m[1].toUpperCase();
+    const parts = m[2].split('~');
+    if (parts.length < 36) continue;
+    const price = parseFloat(parts[3]);
+    const prevClose = parseFloat(parts[4]);
+    if (!Number.isFinite(price) || price <= 0) continue;
+    const change24h = Number.isFinite(parseFloat(parts[31]))
+      ? parseFloat(parts[31])
+      : Number.isFinite(prevClose)
+      ? price - prevClose
+      : 0;
+    const changePercent24h = Number.isFinite(parseFloat(parts[32]))
+      ? parseFloat(parts[32])
+      : prevClose > 0
+      ? (change24h / prevClose) * 100
+      : 0;
+    const high24h = parseFloat(parts[33]) || price;
+    const low24h = parseFloat(parts[34]) || price;
+    const volHands = parseFloat(parts[6]) || 0; // 手 (100 shares)
+    const slashParts = String(parts[35] || '').split('/');
+    const amountYuan = parseFloat(slashParts[2]) || (parseFloat(parts[37]) || 0) * 10000;
+    tickers[sym] = {
+      symbol: sym,
+      price,
+      change24h,
+      changePercent24h,
+      high24h,
+      low24h,
+      volume24h: volHands * 100,
+      quoteVolume24h: amountYuan,
+    };
+  }
+  return tickers;
+}
+
+async function fetchTencentCNKlines(symbol, tf, proxyCfg) {
+  const sym = normalizeAShareCode(symbol);
+  const code = sym.toLowerCase();
+
+  if (tf === '1d' || tf === '1w') {
+    const period = tf === '1w' ? 'week' : 'day';
+    const url = `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${encodeURIComponent(
+      code
+    )},${period},,,300,qfq`;
+    const text = await safeFetchText(
+      url,
+      { Referer: 'https://gu.qq.com/', Accept: 'application/json' },
+      { retries: 0, proxyCfg, timeoutMs: 8000 }
+    );
+    const json = JSON.parse(text || '{}');
+    const node = json?.data?.[code];
+    const rows = node?.[`qfq${period}`] || node?.[period];
+    if (!Array.isArray(rows) || rows.length === 0) {
+      throw new Error(`腾讯 A 股无 ${sym} ${period} 数据`);
+    }
+    return rows
+      .map((r) => ({
+        time: cnWallClockToUnix(r[0]),
+        open: parseFloat(r[1]),
+        close: parseFloat(r[2]),
+        high: parseFloat(r[3]),
+        low: parseFloat(r[4]),
+        volume: (parseFloat(r[5]) || 0) * 100,
+      }))
+      .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close))
+      .sort((a, b) => a.time - b.time);
+  }
+
+  const barMap = { '1m': 'm1', '5m': 'm5', '15m': 'm15', '1h': 'm60', '4h': 'm60' };
+  const bar = barMap[tf] || 'm15';
+  const count = tf === '4h' ? 320 : 260;
+  const url = `https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=${encodeURIComponent(
+    code
+  )},${bar},,${count}`;
+  const text = await safeFetchText(
+    url,
+    { Referer: 'https://gu.qq.com/', Accept: 'application/json' },
+    { retries: 0, proxyCfg, timeoutMs: 8000 }
+  );
+  const json = JSON.parse(text || '{}');
+  const rows = json?.data?.[code]?.[bar];
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new Error(`腾讯 A 股无 ${sym} ${bar} 分时数据`);
+  }
+  const parsed = rows
+    .map((r) => ({
+      time: cnWallClockToUnix(r[0]),
+      open: parseFloat(r[1]),
+      close: parseFloat(r[2]),
+      high: parseFloat(r[3]),
+      low: parseFloat(r[4]),
+      volume: (parseFloat(r[5]) || 0) * 100,
+    }))
+    .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close))
+    .sort((a, b) => a.time - b.time);
+
+  return tf === '4h' ? aggregateCandles4h(parsed) : parsed;
+}
+
+async function fetchSinaCNKlines(symbol, tf, proxyCfg) {
+  const sym = normalizeAShareCode(symbol);
+  const code = sym.toLowerCase();
+  const scaleMap = {
+    '1m': 5,
+    '5m': 5,
+    '15m': 15,
+    '1h': 60,
+    '4h': 60,
+    '1d': 240,
+    '1w': 1200,
+  };
+  const scale = scaleMap[tf] || 15;
+  const url = `https://quotes.sina.cn/cn/api/jsonp_v2.php/cb/CN_MarketDataService.getKLineData?symbol=${encodeURIComponent(
+    code
+  )}&scale=${scale}&ma=no&datalen=260`;
+  const text = await safeFetchText(
+    url,
+    { Referer: 'https://finance.sina.com.cn/' },
+    { retries: 0, proxyCfg, timeoutMs: 8000 }
+  );
+  const start = text.indexOf('[');
+  const end = text.lastIndexOf(']');
+  if (start === -1 || end <= start) throw new Error(`新浪 A 股无 ${sym} K 线数据`);
+  const raw = JSON.parse(text.slice(start, end + 1));
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error(`新浪 A 股空 K 线 (${sym})`);
+
+  const parsed = raw
+    .map((r) => ({
+      time: cnWallClockToUnix(r.day),
+      open: parseFloat(r.open),
+      high: parseFloat(r.high),
+      low: parseFloat(r.low),
+      close: parseFloat(r.close),
+      volume: parseFloat(r.volume) || 0,
+    }))
+    .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close))
+    .sort((a, b) => a.time - b.time);
+
+  return tf === '4h' ? aggregateCandles4h(parsed) : parsed;
+}
+
+async function searchSinaCNStocks(query, proxyCfg) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const url = `https://suggest3.sinajs.cn/suggest/type=11,12,81&key=${encodeURIComponent(q)}`;
+  const buf = await safeFetchBuffer(
+    url,
+    { Referer: 'https://finance.sina.com.cn/' },
+    { proxyCfg, timeoutMs: 6000 }
+  );
+  const text = new TextDecoder('gbk').decode(buf);
+  const m = text.match(/"([^"]*)"/);
+  if (!m || !m[1]) return [];
+  const results = [];
+  const seen = new Set();
+  for (const row of m[1].split(';')) {
+    const cols = row.split(',');
+    if (cols.length < 5) continue;
+    const rawCode = String(cols[3] || '').toUpperCase();
+    if (!/^(SH|SZ|BJ)\d{6}$/.test(rawCode)) continue;
+    if (seen.has(rawCode)) continue;
+    seen.add(rawCode);
+    const digits = rawCode.slice(2);
+    const name = String(cols[4] || cols[0] || digits).trim();
+    const exchange = rawCode.startsWith('SH')
+      ? '上交所'
+      : rawCode.startsWith('BJ')
+      ? '北交所'
+      : '深交所';
+    results.push({
+      symbol: rawCode,
+      market: 'cn',
+      displayCode: digits,
+      quoteAsset: 'CNY',
+      name,
+      exchange,
+      pricePrecision: 2,
+    });
+    if (results.length >= 12) break;
+  }
+  return results;
+}
+
 export async function fetchMarketCandlesForVault(market, symbol, timeframe, vault) {
   const userProxy = getUserProxyConfig(vault || {});
   const sym = String(symbol || '').trim().toUpperCase();
   const tf = String(timeframe || '15m').trim();
+
+  if (market === 'cn') {
+    const errors = [];
+    for (const p of ['tencent', 'sina']) {
+      try {
+        const candles =
+          p === 'tencent'
+            ? await fetchTencentCNKlines(sym, tf, userProxy)
+            : await fetchSinaCNKlines(sym, tf, userProxy);
+        return { candles, provider: p };
+      } catch (err) {
+        errors.push(`${p}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    throw new Error(`A 股 K 线获取失败（${errors.join(' | ')}）`);
+  }
 
   if (market === 'crypto') {
     const preferred = String(vault?.preferences?.cryptoProvider || 'auto').trim().toLowerCase();
@@ -2589,6 +2885,65 @@ async function executeOpenAIChatCall(baseUrl, apiKey, model, messages, temperatu
         return true;
       }
       sendJson(502, { error: `加密货币行情获取失败（${errors.join(' | ')}）` });
+      return true;
+    }
+
+    // China A-Share search (supports Chinese name, pinyin, or 6-digit code via Sina suggest)
+    if (parsed.pathname === '/api/cn/search') {
+      const q = (parsed.searchParams.get('q') ?? '').trim();
+      const items = await searchSinaCNStocks(q, userProxy);
+      sendJson(200, { items });
+      return true;
+    }
+
+    // China A-Share batch quotes (Tencent Finance)
+    if (parsed.pathname === '/api/cn/quotes') {
+      const symbolsParam = parsed.searchParams.get('symbols') ?? '';
+      const symbols = symbolsParam
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+      if (symbols.length === 0) {
+        sendJson(400, { error: 'Missing symbols parameter' });
+        return true;
+      }
+      const tickers = await fetchTencentCNQuotes(symbols, userProxy);
+      sendJson(200, { tickers, provider: 'tencent' });
+      return true;
+    }
+
+    // China A-Share K-lines (Tencent primary + Sina automatic failover)
+    if (parsed.pathname === '/api/cn/klines') {
+      const symbol = normalizeAShareCode(parsed.searchParams.get('symbol') ?? '');
+      const tf = (parsed.searchParams.get('tf') ?? '15m').trim();
+      if (!symbol) {
+        sendJson(400, { error: 'Missing symbol parameter' });
+        return true;
+      }
+
+      const errors = [];
+      for (const p of ['tencent', 'sina']) {
+        try {
+          const candles =
+            p === 'tencent'
+              ? await fetchTencentCNKlines(symbol, tf, userProxy)
+              : await fetchSinaCNKlines(symbol, tf, userProxy);
+
+          let ticker = undefined;
+          try {
+            const qMap = await fetchTencentCNQuotes([symbol], userProxy);
+            ticker = qMap[symbol];
+          } catch {
+            // optional quote attach
+          }
+          sendJson(200, { candles, ticker, provider: p });
+          return true;
+        } catch (err) {
+          errors.push(`${p}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      sendJson(502, { error: `A 股行情获取失败（${errors.join(' | ')}）` });
       return true;
     }
 

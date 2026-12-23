@@ -149,7 +149,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <Search size={14} style={{ color: 'var(--text-secondary)' }} />
           <span>{info.displayCode}</span>
           <span className={`tv-badge-market ${market}`}>
-            {market === 'us' ? '美股' : '加密'}
+            {market === 'us' ? '美股' : market === 'cn' ? 'A股' : '加密'}
           </span>
           <span className="tv-symbol-kbd">⌘K</span>
         </button>
@@ -157,7 +157,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         {ticker && (
           <div className="tv-price-chip tabular-nums">
             <span className={`tv-price-chip-val ${isPositive ? 'text-up' : 'text-down'}`}>
-              {market === 'us' ? '$' : ''}
+              {market === 'us' ? '$' : market === 'cn' ? '¥' : ''}
               {formatPrice(ticker.price, info.pricePrecision)}
             </span>
             <span className={`tv-price-chip-chg ${isPositive ? 'bg-up' : 'bg-down'}`}>

@@ -57,6 +57,13 @@ type FeedFilter = 'all' | 'active' | NewsSentiment;
 function inferMarketFromInput(raw: string): { symbol: string; market: MarketType } | null {
   const clean = raw.trim().toUpperCase().replace(/[^A-Z0-9.-]/g, '');
   if (!clean) return null;
+  if (/^(SH|SZ|BJ)\d{6}$/.test(clean)) {
+    return { symbol: clean, market: 'cn' };
+  }
+  if (/^\d{6}$/.test(clean)) {
+    const prefix = /^(6|5|9)/.test(clean) ? 'SH' : /^(4|8|92)/.test(clean) ? 'BJ' : 'SZ';
+    return { symbol: `${prefix}${clean}`, market: 'cn' };
+  }
   if (clean.endsWith('USDT')) {
     return { symbol: clean, market: 'crypto' };
   }

@@ -107,6 +107,7 @@ export async function fetchAvailableAIModels(config: {
   aiProvider?: AIProviderPreset;
   aiBaseUrl: string;
   aiApiKey?: string;
+  aiProtocol?: string;
 }): Promise<string[]> {
   const res = await fetch('/api/ai/models', {
     method: 'POST',
@@ -116,6 +117,7 @@ export async function fetchAvailableAIModels(config: {
       provider: config.aiProvider,
       baseUrl: config.aiBaseUrl,
       apiKey: config.aiApiKey,
+      protocol: config.aiProtocol ?? 'auto',
     }),
   });
   const data = await res.json().catch(() => ({}));

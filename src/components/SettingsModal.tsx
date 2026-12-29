@@ -24,6 +24,9 @@ import {
   AppSettings,
   DEFAULT_SETTINGS,
   getDefaultModelForProviderModule,
+  getPresetModelsForChannel,
+  getTierDefaultsForChannel,
+  isAntigravityChannel,
   isProviderKeyConfigured,
   ProxyTestResult,
   resolveAIModuleEndpoint,
@@ -285,7 +288,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       patch.model !== undefined
         ? patch.model
         : patch.provider && patch.provider !== cur.provider
-        ? getDefaultModelForProviderModule(patch.provider, moduleId)
+        ? getDefaultModelForProviderModule(
+            patch.provider,
+            moduleId,
+            getProviderChannel(patch.provider)
+          )
         : cur.model;
 
     const nextModules = {
@@ -309,8 +316,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleApplyProviderToAllModules = (pid: AIProviderPreset) => {
-    const td = AI_PROVIDER_PRESETS[pid].tierDefaults;
     const ch = getProviderChannel(pid);
+    const td = getTierDefaultsForChannel(pid, ch);
     setSlotTestStatus({});
     onUpdate({
       aiProvider: pid,
@@ -372,8 +379,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         aiProvider: pid,
         aiBaseUrl: ch.baseUrl,
         aiApiKey: drafts[keyField].trim(),
+        aiProtocol: ch.protocol,
       });
-      setFetchedModelsByProvider((prev) => ({ ...prev, [pid]: list.slice(0, 30) }));
+      setFetchedModelsByProvider((prev) => ({ ...prev, [pid]: list.slice(0, 100) }));
       if (list.length === 0) {
         setAiTestMsg({
           ok: false,
@@ -398,7 +406,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleTestProviderChannel = async (pid: AIProviderPreset) => {
     const ch = getProviderChannel(pid);
     const keyField = AI_PROVIDER_SECRET_MAP[pid];
-    const probeModel = AI_PROVIDER_PRESETS[pid].defaultModel;
+    let probeModel = AI_PROVIDER_PRESETS[pid].defaultModel;
+    if (isAntigravityChannel(ch)) {
+      const fetched = fetchedModelsByProvider[pid] ?? [];
+      const moduleMatch = (['L2', 'L1', 'L3', 'L4', 'translator'] as AIModuleId[])
+        .map((slot) => resolveAIModuleEndpoint(settings, slot))
+        .find((ep) => ep.provider === pid && /^(claude|gemini)/i.test(ep.model));
+      probeModel =
+        moduleMatch?.model ||
+        getTierDefaultsForChannel(pid, ch).aiModelFast ||
+        fetched[0];
+    }
     setAiTesting(true);
     setAiTestMsg(null);
     try {
@@ -1208,7 +1226,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                                   <div className="tv-setting-row" style={{ marginTop: 10 }}>
                                     <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                                      兼容协议（sub2api 选「自动」即可）
+                                      兼容协议（sub2api 走 Antigravity 选「Antigravity」）
                                     </span>
                                     <div className="tv-seg-group">
                                       {(
@@ -1217,6 +1235,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                           { id: 'openai-chat', label: 'Chat' },
                                           { id: 'openai-responses', label: 'Responses' },
                                           { id: 'anthropic', label: 'Claude' },
+                                          { id: 'antigravity', label: 'Antigravity' },
                                         ] as Array<{ id: AIProtocol; label: string }>
                                       ).map((p) => (
                                         <button
@@ -1306,7 +1325,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 fetchedModelsByProvider[ep.provider] &&
                                 fetchedModelsByProvider[ep.provider]!.length > 0
                                   ? fetchedModelsByProvider[ep.provider]!
-                                  : AI_PROVIDER_PRESETS[ep.provider].models;
+                                  : getPresetModelsForChannel(
+                                      ep.provider,
+                                      getProviderChannel(ep.provider)
+                                    );
 
                               return (
                                 <div

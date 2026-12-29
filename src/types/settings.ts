@@ -5,7 +5,12 @@ import { DEFAULT_PAPER_ACCOUNT, PaperAccountState } from '../services/quantEngin
 
 export type ColorScheme = 'green-up' | 'red-up';
 export type AIProviderPreset = 'openai' | 'sub2api' | 'gemini' | 'deepseek' | 'custom';
-export type AIProtocol = 'auto' | 'openai-chat' | 'openai-responses' | 'anthropic';
+export type AIProtocol =
+  | 'auto'
+  | 'openai-chat'
+  | 'openai-responses'
+  | 'anthropic'
+  | 'antigravity';
 export type AITier = 'L1' | 'L2' | 'L3' | 'L4';
 export type AIModuleId = AITier | 'translator';
 export type WebhookFormat =
@@ -127,7 +132,7 @@ export const AI_PROVIDER_PRESETS: Record<AIProviderPreset, AIProviderMeta> = {
     id: 'sub2api',
     name: 'sub2api 网关',
     shortName: 'sub2api',
-    tagline: '订阅转 API 网关 · 原生支持 Codex Responses / Chat / Claude',
+    tagline: '订阅转 API 网关 · 原生支持 Codex Responses / Antigravity (Claude & Gemini) / Chat',
     defaultBaseUrl: 'https://your-sub2api.example.com/v1',
     defaultModel: 'gpt-6.1-sol',
     tierDefaults: {
@@ -138,7 +143,8 @@ export const AI_PROVIDER_PRESETS: Record<AIProviderPreset, AIProviderMeta> = {
       aiModelTranslator: 'gpt-5.6-luna',
     },
     models: ['gpt-5.6-luna', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6-astra'],
-    needsProxyHint: '填入你的 sub2api 地址（如 https://sub2api.xxx/v1），默认按 Codex wire_api="responses" 协议调用',
+    needsProxyHint:
+      '填入你的 sub2api 地址（如 https://sub2api.xxx/v1 或 https://sub2api.xxx/antigravity）；选「Antigravity」协议时自动按 Claude (/antigravity/v1/messages) 与 Gemini (/antigravity/v1beta) 路由',
   },
   gemini: {
     id: 'gemini',
@@ -209,11 +215,59 @@ export function createDefaultAIProviders(): AIProvidersMap {
   };
 }
 
+export const ANTIGRAVITY_TIER_DEFAULTS = {
+  aiModelFast: 'gemini-2.5-flash',
+  aiModelStandard: 'claude-sonnet-5-5-medium',
+  aiModelDeep: 'claude-sonnet-5-5-high',
+  aiModelFlagship: 'claude-opus-5-5-high',
+  aiModelTranslator: 'gemini-2.5-flash',
+};
+
+export const ANTIGRAVITY_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-3-flash',
+  'claude-sonnet-5-5-low',
+  'claude-sonnet-5-5-medium',
+  'claude-sonnet-5-5-high',
+  'claude-opus-5-5-medium',
+  'claude-opus-5-5-high',
+];
+
+export function isAntigravityChannel(channel?: {
+  baseUrl?: string;
+  protocol?: AIProtocol;
+}): boolean {
+  if (!channel) return false;
+  if (channel.protocol === 'antigravity') return true;
+  return /\/antigravity(\/|$)/i.test(channel.baseUrl || '');
+}
+
+export function getPresetModelsForChannel(
+  provider: AIProviderPreset,
+  channel?: { baseUrl?: string; protocol?: AIProtocol }
+): string[] {
+  if (isAntigravityChannel(channel)) {
+    return ANTIGRAVITY_MODELS;
+  }
+  return AI_PROVIDER_PRESETS[provider].models;
+}
+
+export function getTierDefaultsForChannel(
+  provider: AIProviderPreset,
+  channel?: { baseUrl?: string; protocol?: AIProtocol }
+) {
+  if (isAntigravityChannel(channel)) {
+    return ANTIGRAVITY_TIER_DEFAULTS;
+  }
+  return AI_PROVIDER_PRESETS[provider].tierDefaults;
+}
+
 export function getDefaultModelForProviderModule(
   provider: AIProviderPreset,
-  moduleId: AIModuleId
+  moduleId: AIModuleId,
+  channel?: { baseUrl?: string; protocol?: AIProtocol }
 ): string {
-  const td = AI_PROVIDER_PRESETS[provider].tierDefaults;
+  const td = getTierDefaultsForChannel(provider, channel);
   if (moduleId === 'L1') return td.aiModelFast;
   if (moduleId === 'L2') return td.aiModelStandard;
   if (moduleId === 'L3') return td.aiModelDeep;
@@ -370,7 +424,7 @@ export function resolveAIModuleEndpoint(
   const model = (
     mod?.model ||
     fallbackModel ||
-    getDefaultModelForProviderModule(provider, moduleId)
+    getDefaultModelForProviderModule(provider, moduleId, { baseUrl, protocol })
   ).trim();
 
   return {

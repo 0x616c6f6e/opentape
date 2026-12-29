@@ -79,32 +79,143 @@ function calcBoll(candles, period = 20, mult = 2) {
   return { upper, middle, lower };
 }
 
+export function calcATR(candles, period = 14) {
+  const map = new Map();
+  if (!Array.isArray(candles) || candles.length <= period) return map;
+  const trs = [];
+  for (let i = 1; i < candles.length; i++) {
+    const cur = candles[i];
+    const prevClose = candles[i - 1].close;
+    trs.push(
+      Math.max(
+        cur.high - cur.low,
+        Math.abs(cur.high - prevClose),
+        Math.abs(cur.low - prevClose)
+      )
+    );
+  }
+  if (trs.length < period) return map;
+  let atr = trs.slice(0, period).reduce((s, v) => s + v, 0) / period;
+  map.set(candles[period].time, atr);
+  for (let i = period; i < trs.length; i++) {
+    atr = (atr * (period - 1) + trs[i]) / period;
+    map.set(candles[i + 1].time, atr);
+  }
+  return map;
+}
+
+export function calcLatestVolumeRatio(candles, evalIdx, lookback = 20) {
+  if (!Array.isArray(candles) || evalIdx < lookback) return null;
+  let sum = 0;
+  for (let j = evalIdx - lookback; j < evalIdx; j++) {
+    sum += Number(candles[j]?.volume) || 0;
+  }
+  const avg = sum / lookback;
+  if (avg <= 0) return null;
+  return (Number(candles[evalIdx]?.volume) || 0) / avg;
+}
+
+export function calcTrendSummary(candles, period = 50) {
+  if (!Array.isArray(candles) || candles.length < period + 2) return null;
+  const emaMap = calcEMA(candles, period);
+  const last = candles[candles.length - 1];
+  const emaVal = emaMap.get(last.time);
+  if (emaVal === undefined) return null;
+  const diffPct = emaVal > 0 ? ((last.close - emaVal) / emaVal) * 100 : 0;
+  return {
+    ema: emaVal,
+    close: last.close,
+    above: last.close >= emaVal,
+    diffPct,
+  };
+}
+
 /**
- * Evaluates the latest completed/live bar of `candles` against `cfg`.
- * Returns signal ('buy' | 'sell' | 'hold'), barTime, closePrice, and human-readable reason.
+ * Evaluates the latest closed (or live if confirmClose=false) bar of `candles` against `cfg`.
+ * Returns signal ('buy' | 'sell' | 'hold'), barTime, closePrice, atr, volumeRatio, and human-readable reason.
  */
 export function evaluateStrategyOnCandles(candles, cfg) {
-  if (!Array.isArray(candles) || candles.length < 5) {
+  if (!Array.isArray(candles) || candles.length < 6) {
     return {
       signal: 'hold',
       barTime: 0,
       closePrice: 0,
+      atr: 0,
+      volumeRatio: null,
       reason: 'K 线数量不足',
       indicatorsText: '',
     };
   }
 
-  const lastIdx = candles.length - 1;
-  const cur = candles[lastIdx];
-  const prev = candles[lastIdx - 1];
+  // Default confirmClose=true to avoid repainting false signals on live intra-bar wicks
+  const confirmClose = cfg?.confirmClose !== false;
+  const evalIdx = confirmClose ? candles.length - 2 : candles.length - 1;
+  const evalCandles = confirmClose ? candles.slice(0, candles.length - 1) : candles;
+  const lastIdx = evalCandles.length - 1;
+  const cur = evalCandles[lastIdx];
+  const prev = evalCandles[lastIdx - 1];
   const strategyId = cfg?.strategyId || 'ma_cross';
+
+  const atrPeriod = Math.max(2, Math.round(Number(cfg?.atrPeriod) || 14));
+  const atrMap = calcATR(evalCandles, atrPeriod);
+  const atrVal = atrMap.get(cur.time) || 0;
+  const volRatio = calcLatestVolumeRatio(evalCandles, lastIdx, 20);
+  const trendPeriod = Math.max(0, Math.round(Number(cfg?.trendFilterPeriod) || 0));
+  const trendEma = trendPeriod > 0 ? calcEMA(evalCandles, trendPeriod).get(cur.time) : undefined;
+  const volRatioReq = Math.max(0, Number(cfg?.volumeFilterRatio) || 0);
+
+  const finalize = (raw) => {
+    const extraMeta = [
+      atrVal > 0 ? `ATR(${atrPeriod})=${atrVal.toFixed(4)}` : '',
+      volRatio !== null ? `量比=${volRatio.toFixed(2)}x` : '',
+      trendEma !== undefined ? `EMA${trendPeriod}=${trendEma.toFixed(4)}` : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
+    const indicatorsText = [raw.indicatorsText, extraMeta].filter(Boolean).join(' | ');
+
+    let signal = raw.signal;
+    let reason = raw.reason;
+    if (signal === 'buy') {
+      if (trendEma !== undefined && cur.close < trendEma) {
+        signal = 'hold';
+        reason = `过滤逆势做多（收盘低于 EMA${trendPeriod}）`;
+      } else if (volRatioReq > 0 && volRatio !== null && volRatio < volRatioReq) {
+        signal = 'hold';
+        reason = `过滤缩量信号（量比 ${volRatio.toFixed(2)}x < ${volRatioReq}x）`;
+      }
+    } else if (signal === 'sell' && cfg?.allowShort) {
+      // Note: closing an existing long is still handled by raw.exitLongSignal if needed,
+      // while opening a counter-trend short is filtered by trend/volume.
+      if (trendEma !== undefined && cur.close > trendEma) {
+        reason = `${reason}（高于 EMA${trendPeriod}，仅平多不开空）`;
+        return {
+          ...raw,
+          signal: 'sell',
+          blockShortOpen: true,
+          atr: atrVal,
+          volumeRatio: volRatio,
+          reason,
+          indicatorsText,
+        };
+      }
+    }
+    return {
+      ...raw,
+      signal,
+      atr: atrVal,
+      volumeRatio: volRatio,
+      reason: confirmClose && signal !== 'hold' ? `[收盘确认] ${reason}` : reason,
+      indicatorsText,
+    };
+  };
 
   if (strategyId === 'ma_cross') {
     const fastP = Math.max(2, Math.round(Number(cfg.fastPeriod) || 7));
     const slowP = Math.max(fastP + 1, Math.round(Number(cfg.slowPeriod) || 25));
     const useEma = cfg.useEma !== false;
-    const fastMap = useEma ? calcEMA(candles, fastP) : calcSMA(candles, fastP);
-    const slowMap = useEma ? calcEMA(candles, slowP) : calcSMA(candles, slowP);
+    const fastMap = useEma ? calcEMA(evalCandles, fastP) : calcSMA(evalCandles, fastP);
+    const slowMap = useEma ? calcEMA(evalCandles, slowP) : calcSMA(evalCandles, slowP);
     const fPrev = fastMap.get(prev.time);
     const sPrev = slowMap.get(prev.time);
     const fCur = fastMap.get(cur.time);
@@ -117,92 +228,92 @@ export function evaluateStrategyOnCandles(candles, cfg) {
       fCur === undefined ||
       sCur === undefined
     ) {
-      return {
+      return finalize({
         signal: 'hold',
         barTime: cur.time,
         closePrice: cur.close,
         reason: `${maType}(${fastP}/${slowP}) 预热不足`,
         indicatorsText: '',
-      };
+      });
     }
 
     const indicatorsText = `${maType}${fastP}=${fCur.toFixed(4)}, ${maType}${slowP}=${sCur.toFixed(4)}`;
     if (fPrev <= sPrev && fCur > sCur) {
-      return {
+      return finalize({
         signal: 'buy',
         barTime: cur.time,
         closePrice: cur.close,
         reason: `${maType}${fastP} 上穿 ${maType}${slowP}（金叉做多）`,
         indicatorsText,
-      };
+      });
     }
     if (fPrev >= sPrev && fCur < sCur) {
-      return {
+      return finalize({
         signal: 'sell',
         barTime: cur.time,
         closePrice: cur.close,
         reason: `${maType}${fastP} 下穿 ${maType}${slowP}（死叉离场）`,
         indicatorsText,
-      };
+      });
     }
-    return {
+    return finalize({
       signal: 'hold',
       barTime: cur.time,
       closePrice: cur.close,
       reason: `观望 · ${fCur > sCur ? '多头排列中' : '空头排列中'}`,
       indicatorsText,
-    };
+    });
   }
 
   if (strategyId === 'rsi_reversion') {
     const p = Math.max(2, Math.round(Number(cfg.rsiPeriod) || 14));
     const oversold = Number(cfg.rsiOversold) || 30;
     const overbought = Number(cfg.rsiOverbought) || 70;
-    const rsi = calcRSI(candles, p);
+    const rsi = calcRSI(evalCandles, p);
     const rPrev = rsi.get(prev.time);
     const rCur = rsi.get(cur.time);
     if (rPrev === undefined || rCur === undefined) {
-      return {
+      return finalize({
         signal: 'hold',
         barTime: cur.time,
         closePrice: cur.close,
         reason: `RSI(${p}) 数据不足`,
         indicatorsText: '',
-      };
+      });
     }
     const indicatorsText = `RSI(${p})=${rCur.toFixed(1)} (前值 ${rPrev.toFixed(1)})`;
     if (rPrev <= oversold && rCur > oversold) {
-      return {
+      return finalize({
         signal: 'buy',
         barTime: cur.time,
         closePrice: cur.close,
         reason: `RSI(${p}) 自超卖区上穿 ${oversold}（现 ${rCur.toFixed(1)}）`,
         indicatorsText,
-      };
+      });
     }
     if (rPrev >= overbought && rCur < overbought) {
-      return {
+      return finalize({
         signal: 'sell',
         barTime: cur.time,
         closePrice: cur.close,
         reason: `RSI(${p}) 自超买区回落跌破 ${overbought}（现 ${rCur.toFixed(1)}）`,
         indicatorsText,
-      };
+      });
     }
-    return {
+    return finalize({
       signal: 'hold',
       barTime: cur.time,
       closePrice: cur.close,
       reason: `观望 · RSI(${p})=${rCur.toFixed(1)}`,
       indicatorsText,
-    };
+    });
   }
 
   if (strategyId === 'boll_band') {
     const p = Math.max(5, Math.round(Number(cfg.bollPeriod) || 20));
     const std = Math.max(0.5, Number(cfg.bollStd) || 2);
     const mode = cfg.bollMode === 'breakout' ? 'breakout' : 'reversion';
-    const boll = calcBoll(candles, p, std);
+    const boll = calcBoll(evalCandles, p, std);
     const upPrev = boll.upper.get(prev.time);
     const lowPrev = boll.lower.get(prev.time);
     const upCur = boll.upper.get(cur.time);
@@ -215,109 +326,109 @@ export function evaluateStrategyOnCandles(candles, cfg) {
       midCur === undefined ||
       lowCur === undefined
     ) {
-      return {
+      return finalize({
         signal: 'hold',
         barTime: cur.time,
         closePrice: cur.close,
         reason: `BOLL(${p},${std}) 数据不足`,
         indicatorsText: '',
-      };
+      });
     }
     const indicatorsText = `BOLL 上:${upCur.toFixed(3)} 中:${midCur.toFixed(3)} 下:${lowCur.toFixed(3)}`;
     if (mode === 'reversion') {
       if (prev.close <= lowPrev && cur.close > lowCur) {
-        return {
+        return finalize({
           signal: 'buy',
           barTime: cur.time,
           closePrice: cur.close,
           reason: `价格自布林下轨反弹站回下轨之上`,
           indicatorsText,
-        };
+        });
       }
       if (cur.close >= upCur) {
-        return {
+        return finalize({
           signal: 'sell',
           barTime: cur.time,
           closePrice: cur.close,
           reason: `价格触及布林上轨（均值回归止盈）`,
           indicatorsText,
-        };
+        });
       }
     } else {
       if (prev.close <= upPrev && cur.close > upCur) {
-        return {
+        return finalize({
           signal: 'buy',
           barTime: cur.time,
           closePrice: cur.close,
           reason: `放量突破布林上轨（动量追击）`,
           indicatorsText,
-        };
+        });
       }
       if (cur.close < midCur) {
-        return {
+        return finalize({
           signal: 'sell',
           barTime: cur.time,
           closePrice: cur.close,
           reason: `跌破布林中轨（趋势离场）`,
           indicatorsText,
-        };
+        });
       }
     }
-    return {
+    return finalize({
       signal: 'hold',
       barTime: cur.time,
       closePrice: cur.close,
       reason: `观望 · 位于布林带通道内`,
       indicatorsText,
-    };
+    });
   }
 
   // Donchian Channel Breakout
   const entryN = Math.max(3, Math.round(Number(cfg.donchianEntry) || 20));
   const exitN = Math.max(2, Math.round(Number(cfg.donchianExit) || 10));
-  if (candles.length <= Math.max(entryN, exitN)) {
-    return {
+  if (evalCandles.length <= Math.max(entryN, exitN)) {
+    return finalize({
       signal: 'hold',
       barTime: cur.time,
       closePrice: cur.close,
       reason: `唐奇安通道(${entryN}/${exitN}) K线不足`,
       indicatorsText: '',
-    };
+    });
   }
   let prevHigh = -Infinity;
   for (let j = lastIdx - entryN; j < lastIdx; j++) {
-    if (candles[j].high > prevHigh) prevHigh = candles[j].high;
+    if (evalCandles[j].high > prevHigh) prevHigh = evalCandles[j].high;
   }
   let prevLow = Infinity;
   for (let j = lastIdx - exitN; j < lastIdx; j++) {
-    if (candles[j].low < prevLow) prevLow = candles[j].low;
+    if (evalCandles[j].low < prevLow) prevLow = evalCandles[j].low;
   }
   const indicatorsText = `${entryN}高:${prevHigh.toFixed(4)}, ${exitN}低:${prevLow.toFixed(4)}`;
   if (cur.close > prevHigh) {
-    return {
+    return finalize({
       signal: 'buy',
       barTime: cur.time,
       closePrice: cur.close,
       reason: `收盘突破近 ${entryN} 根 K 线新高`,
       indicatorsText,
-    };
+    });
   }
   if (cur.close < prevLow) {
-    return {
+    return finalize({
       signal: 'sell',
       barTime: cur.time,
       closePrice: cur.close,
       reason: `收盘跌破近 ${exitN} 根 K 线新低`,
       indicatorsText,
-    };
+    });
   }
-  return {
+  return finalize({
     signal: 'hold',
     barTime: cur.time,
     closePrice: cur.close,
     reason: `观望 · 通道区间震荡`,
     indicatorsText,
-  };
+  });
 }
 
 export function normalizePaperAccount(raw) {
@@ -386,7 +497,7 @@ export function closePaperPositionOnAccount(account, posId, livePrice, feeBps = 
 }
 
 export function executeServerPaperSignal(account, params) {
-  const { symbol, market, signal, price, strategyConfig, reason } = params;
+  const { symbol, market, signal, price, strategyConfig, reason, atr = 0, blockShortOpen = false } = params;
   const acct = normalizePaperAccount(account);
   if (!Number.isFinite(price) || price <= 0 || signal === 'hold') {
     return { account: acct, actionSummary: '' };
@@ -396,8 +507,40 @@ export function executeServerPaperSignal(account, params) {
   const feeRate = feeBps / 10000;
   const slPct = Math.max(0, Number(strategyConfig?.stopLossPct) || 0);
   const tpPct = Math.max(0, Number(strategyConfig?.takeProfitPct) || 0);
+  const useAtrStops = Boolean(strategyConfig?.useAtrStops && atr > 0);
+  const atrSlMult = Math.max(0.2, Number(strategyConfig?.atrSlMult) || 2);
+  const atrTpMult = Math.max(0, Number(strategyConfig?.atrTpMult) || 4);
+  const breakevenAt1R = Boolean(strategyConfig?.breakevenAt1R);
+  const trailingStopPct = Math.max(0, Number(strategyConfig?.trailingStopPct) || 0);
+  const riskPerTradePct = Math.max(0, Number(strategyConfig?.riskPerTradePct) || 0);
   const allowShort = Boolean(strategyConfig?.allowShort);
   const posPct = Math.min(50, Math.max(10, Number(strategyConfig?.positionPct) || 25));
+
+  const computeSlTp = (side) => {
+    let stopLoss;
+    let takeProfit;
+    if (useAtrStops) {
+      stopLoss = side === 'long' ? Math.max(0, price - atr * atrSlMult) : price + atr * atrSlMult;
+      if (atrTpMult > 0) {
+        takeProfit = side === 'long' ? price + atr * atrTpMult : Math.max(0, price - atr * atrTpMult);
+      }
+    } else {
+      if (slPct > 0) stopLoss = side === 'long' ? price * (1 - slPct / 100) : price * (1 + slPct / 100);
+      if (tpPct > 0) takeProfit = side === 'long' ? price * (1 + tpPct / 100) : price * (1 - tpPct / 100);
+    }
+    const initialRisk = stopLoss && stopLoss > 0 ? Math.abs(price - stopLoss) : 0;
+    return { stopLoss, takeProfit, initialRisk };
+  };
+
+  const computeBudget = (initialRisk) => {
+    const maxBudget = Math.min(acct.cash * (posPct / 100), acct.cash);
+    if (riskPerTradePct > 0 && initialRisk > 0) {
+      const riskUsd = acct.cash * (riskPerTradePct / 100);
+      const riskNotional = (riskUsd / initialRisk) * price;
+      return Math.min(maxBudget, Math.max(100, riskNotional * (1 + feeRate)));
+    }
+    return maxBudget;
+  };
 
   const existing = acct.positions.find((p) => p.symbol === symbol && p.market === market);
 
@@ -418,7 +561,8 @@ export function executeServerPaperSignal(account, params) {
       };
     }
     if (!existing && acct.cash >= 100) {
-      const budget = Math.min(acct.cash * (posPct / 100), acct.cash);
+      const { stopLoss, takeProfit, initialRisk } = computeSlTp('long');
+      const budget = computeBudget(initialRisk);
       const notional = budget / (1 + feeRate);
       const fee = notional * feeRate;
       const qty = notional / price;
@@ -429,8 +573,15 @@ export function executeServerPaperSignal(account, params) {
         side: 'long',
         qty,
         entryPrice: price,
-        stopLoss: slPct > 0 ? price * (1 - slPct / 100) : undefined,
-        takeProfit: tpPct > 0 ? price * (1 + tpPct / 100) : undefined,
+        stopLoss,
+        takeProfit,
+        initialRisk: initialRisk || undefined,
+        breakevenAt1R,
+        breakevenMoved: false,
+        trailingStopPct: trailingStopPct || undefined,
+        highestPrice: price,
+        lowestPrice: price,
+        atrAtEntry: atr || undefined,
         openedAt: Date.now(),
         source: 'strategy',
       };
@@ -454,7 +605,7 @@ export function executeServerPaperSignal(account, params) {
           positions: [pos, ...acct.positions],
           history: [rec, ...acct.history].slice(0, 150),
         },
-        actionSummary: `模拟开多 ${symbol} @ ${price} ($${notional.toFixed(0)})`,
+        actionSummary: `模拟开多 ${symbol} @ ${price} ($${notional.toFixed(0)}${stopLoss ? ` · SL ${stopLoss.toFixed(4)}` : ''})`,
       };
     }
   } else if (signal === 'sell') {
@@ -473,8 +624,9 @@ export function executeServerPaperSignal(account, params) {
           : '',
       };
     }
-    if (!existing && allowShort && acct.cash >= 100) {
-      const budget = Math.min(acct.cash * (posPct / 100), acct.cash);
+    if (!existing && allowShort && !blockShortOpen && acct.cash >= 100) {
+      const { stopLoss, takeProfit, initialRisk } = computeSlTp('short');
+      const budget = computeBudget(initialRisk);
       const notional = budget / (1 + feeRate);
       const fee = notional * feeRate;
       const qty = notional / price;
@@ -485,8 +637,15 @@ export function executeServerPaperSignal(account, params) {
         side: 'short',
         qty,
         entryPrice: price,
-        stopLoss: slPct > 0 ? price * (1 + slPct / 100) : undefined,
-        takeProfit: tpPct > 0 ? price * (1 - tpPct / 100) : undefined,
+        stopLoss,
+        takeProfit,
+        initialRisk: initialRisk || undefined,
+        breakevenAt1R,
+        breakevenMoved: false,
+        trailingStopPct: trailingStopPct || undefined,
+        highestPrice: price,
+        lowestPrice: price,
+        atrAtEntry: atr || undefined,
         openedAt: Date.now(),
         source: 'strategy',
       };
@@ -510,7 +669,7 @@ export function executeServerPaperSignal(account, params) {
           positions: [pos, ...acct.positions],
           history: [rec, ...acct.history].slice(0, 150),
         },
-        actionSummary: `模拟开空 ${symbol} @ ${price} ($${notional.toFixed(0)})`,
+        actionSummary: `模拟开空 ${symbol} @ ${price} ($${notional.toFixed(0)}${stopLoss ? ` · SL ${stopLoss.toFixed(4)}` : ''})`,
       };
     }
   }

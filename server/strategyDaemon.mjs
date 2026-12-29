@@ -4,6 +4,7 @@ import {
   saveUserVault,
 } from './userStore.mjs';
 import {
+  calcTrendSummary,
   closePaperPositionOnAccount,
   evaluateStrategyOnCandles,
   executeServerPaperSignal,
@@ -31,25 +32,86 @@ function appendServerEvent(vault, event) {
   vault.serverEvents = [event, ...existing].slice(0, 80);
 }
 
+function pickHigherTimeframe(tf) {
+  const clean = String(tf || '15m').toLowerCase();
+  if (clean === '1m' || clean === '5m' || clean === '15m' || clean === '1h') return '4h';
+  if (clean === '4h') return '1d';
+  return '1w';
+}
+
 async function confirmSignalWithAI(vault, task, evalRes, candles) {
   if (!daemonDeps?.callAI) return { confirmed: true, note: '' };
   try {
     const recent = candles
-      .slice(-8)
+      .slice(-10)
       .map((c) => `O:${c.open} H:${c.high} L:${c.low} C:${c.close} V:${c.volume}`)
       .join('\n');
+
+    // Gather higher-timeframe trend + live crypto derivatives context in parallel
+    const htf = pickHigherTimeframe(task.timeframe);
+    const [htfRes, derivRes] = await Promise.allSettled([
+      daemonDeps.fetchCandles
+        ? daemonDeps.fetchCandles(task.market, task.symbol, htf, vault)
+        : Promise.resolve(null),
+      task.market === 'crypto' && daemonDeps.fetchCryptoDerivatives
+        ? daemonDeps.fetchCryptoDerivatives(task.symbol, vault)
+        : Promise.resolve(null),
+    ]);
+
+    let htfLine = 'Higher-TF Trend: N/A';
+    if (htfRes.status === 'fulfilled' && htfRes.value?.candles?.length) {
+      const ts = calcTrendSummary(htfRes.value.candles, 50);
+      if (ts) {
+        htfLine = `Higher-TF (${htf.toUpperCase()}) EMA50=${ts.ema.toFixed(4)} | Price ${
+          ts.above ? 'ABOVE' : 'BELOW'
+        } EMA50 (${ts.diffPct >= 0 ? '+' : ''}${ts.diffPct.toFixed(2)}%)`;
+      }
+    }
+
+    let derivLine = '';
+    if (derivRes.status === 'fulfilled' && derivRes.value) {
+      const d = derivRes.value;
+      derivLine = `Crypto Derivatives (${d.provider}): Funding=${d.fundingPct.toFixed(
+        4
+      )}%/8h (Ann ${d.fundingAnnualizedPct.toFixed(0)}%) | OI=$${(
+        d.openInterestUsd / 1e6
+      ).toFixed(1)}M | 24hChg=${d.change24hPct.toFixed(2)}% | Tag=${d.tagLabel}`;
+    }
+
+    const acct = normalizePaperAccount(vault.preferences?.paperAccount);
+    const openPosLine = `Open Paper Positions: ${acct.positions.length} | Available Cash: $${acct.cash.toFixed(0)}`;
+
     const messages = [
       {
         role: 'system',
         content:
-          'You are a quantitative trading risk filter. Return ONLY JSON: {"confirm": true|false, "note": "brief 1-sentence Chinese rationale"}. Reject obvious false breakouts or extreme exhaustion.',
+          'You are a senior crypto/multi-asset quantitative risk gatekeeper. Evaluate whether this rule-based trade signal has positive expected value given higher-timeframe trend, volume ratio, ATR volatility, and derivatives crowding (funding rate / OI). Return ONLY valid JSON: {"confirm": true|false, "confidence": 1-10, "note": "简洁一句中文风控结论（不超过35字）"}. Reject obvious counter-trend catches, crowded-funding traps, or low-volume fakeouts.',
       },
       {
         role: 'user',
-        content: `Asset: ${task.symbol} (${task.market}) | TF: ${task.timeframe}\nRule Signal: ${evalRes.signal.toUpperCase()} @ ${evalRes.closePrice}\nRule Reason: ${evalRes.reason}\nIndicators: ${evalRes.indicatorsText}\nLast 8 Bars:\n${recent}`,
+        content: [
+          `Asset: ${task.symbol} (${task.market}) | TF: ${task.timeframe}`,
+          `Rule Signal: ${evalRes.signal.toUpperCase()} @ ${evalRes.closePrice}`,
+          `Rule Reason: ${evalRes.reason}`,
+          `Indicators: ${evalRes.indicatorsText}`,
+          htfLine,
+          derivLine,
+          openPosLine,
+          `Last 10 Bars:\n${recent}`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
       },
     ];
-    const resp = await daemonDeps.callAI(vault, 'L1', messages, 0.1);
+
+    // Prefer L2 (e.g. Claude Sonnet / standard reasoning model), fallback to L1
+    let resp;
+    try {
+      resp = await daemonDeps.callAI(vault, 'L2', messages, 0.1);
+    } catch {
+      resp = await daemonDeps.callAI(vault, 'L1', messages, 0.1);
+    }
+
     const cleaned = String(resp.content || '')
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/i, '')
@@ -58,9 +120,11 @@ async function confirmSignalWithAI(vault, task, evalRes, candles) {
     const e = cleaned.lastIndexOf('}');
     if (s !== -1 && e > s) {
       const parsed = JSON.parse(cleaned.slice(s, e + 1));
+      const conf = Number(parsed.confidence);
+      const confTag = Number.isFinite(conf) ? `[置信${Math.max(1, Math.min(10, Math.round(conf)))}/10] ` : '';
       return {
         confirmed: parsed.confirm !== false,
-        note: String(parsed.note || '').trim(),
+        note: `${confTag}${String(parsed.note || '').trim()}`,
       };
     }
     return { confirmed: true, note: '' };
@@ -136,6 +200,8 @@ async function evaluateSingleTaskForVault(vault, task, { forceRun = false } = {}
           price: evalRes.closePrice,
           strategyConfig: task.strategy,
           reason: evalRes.reason,
+          atr: evalRes.atr || 0,
+          blockShortOpen: Boolean(evalRes.blockShortOpen),
         });
         vault.preferences.paperAccount = exec.account;
         paperAction = exec.actionSummary;
@@ -201,7 +267,9 @@ async function evaluateSingleTaskForVault(vault, task, { forceRun = false } = {}
  */
 async function checkOpenPaperPositionsSLTPForVault(vault) {
   const acct = normalizePaperAccount(vault.preferences?.paperAccount);
-  const guarded = acct.positions.filter((p) => p.stopLoss || p.takeProfit);
+  const guarded = acct.positions.filter(
+    (p) => p.stopLoss || p.takeProfit || p.trailingStopPct || p.breakevenAt1R
+  );
   if (guarded.length === 0) return false;
 
   let changed = false;
@@ -216,7 +284,7 @@ async function checkOpenPaperPositionsSLTPForVault(vault) {
       const res = await daemonDeps.fetchCandles(pos.market, pos.symbol, '15m', vault);
       const last = res.candles[res.candles.length - 1];
       if (last && Number.isFinite(last.close)) {
-        seen.set(k, { price: last.close, provider: res.provider });
+        seen.set(k, { price: last.close, high: last.high, low: last.low, provider: res.provider });
       }
     } catch {
       // ignore transient quote error
@@ -227,19 +295,85 @@ async function checkOpenPaperPositionsSLTPForVault(vault) {
     const info = seen.get(`${pos.market}:${pos.symbol}`);
     if (!info) continue;
     const px = info.price;
-    let triggerReason = '';
-    if (pos.side === 'long') {
-      if (pos.stopLoss && px <= pos.stopLoss) triggerReason = '7×24 触发硬止损';
-      else if (pos.takeProfit && px >= pos.takeProfit) triggerReason = '7×24 触发目标止盈';
+
+    // 1. Update peak favorable price, 1R breakeven move & trailing stop dynamically
+    const livePos = currentAcct.positions.find((p) => p.id === pos.id);
+    if (!livePos) continue;
+
+    if (livePos.side === 'long') {
+      const prevHigh = Number(livePos.highestPrice) || livePos.entryPrice;
+      const nextHigh = Math.max(prevHigh, px, info.high || px);
+      if (nextHigh > prevHigh) {
+        livePos.highestPrice = nextHigh;
+        changed = true;
+      }
+      if (
+        livePos.breakevenAt1R &&
+        !livePos.breakevenMoved &&
+        Number(livePos.initialRisk) > 0 &&
+        nextHigh >= livePos.entryPrice + Number(livePos.initialRisk)
+      ) {
+        livePos.stopLoss = Math.max(Number(livePos.stopLoss) || 0, livePos.entryPrice);
+        livePos.breakevenMoved = true;
+        changed = true;
+      }
+      if (Number(livePos.trailingStopPct) > 0) {
+        const trailSl = nextHigh * (1 - Number(livePos.trailingStopPct) / 100);
+        if (!livePos.stopLoss || trailSl > livePos.stopLoss) {
+          livePos.stopLoss = trailSl;
+          if (trailSl >= livePos.entryPrice) livePos.breakevenMoved = true;
+          changed = true;
+        }
+      }
     } else {
-      if (pos.stopLoss && px >= pos.stopLoss) triggerReason = '7×24 触发空单止损';
-      else if (pos.takeProfit && px <= pos.takeProfit) triggerReason = '7×24 触发空单止盈';
+      const prevLow = Number(livePos.lowestPrice) || livePos.entryPrice;
+      const nextLow = Math.min(prevLow, px, info.low || px);
+      if (nextLow < prevLow) {
+        livePos.lowestPrice = nextLow;
+        changed = true;
+      }
+      if (
+        livePos.breakevenAt1R &&
+        !livePos.breakevenMoved &&
+        Number(livePos.initialRisk) > 0 &&
+        nextLow <= livePos.entryPrice - Number(livePos.initialRisk)
+      ) {
+        livePos.stopLoss = livePos.stopLoss
+          ? Math.min(livePos.stopLoss, livePos.entryPrice)
+          : livePos.entryPrice;
+        livePos.breakevenMoved = true;
+        changed = true;
+      }
+      if (Number(livePos.trailingStopPct) > 0) {
+        const trailSl = nextLow * (1 + Number(livePos.trailingStopPct) / 100);
+        if (!livePos.stopLoss || trailSl < livePos.stopLoss) {
+          livePos.stopLoss = trailSl;
+          if (trailSl <= livePos.entryPrice) livePos.breakevenMoved = true;
+          changed = true;
+        }
+      }
+    }
+
+    // 2. Check SL/TP trigger
+    let triggerReason = '';
+    if (livePos.side === 'long') {
+      if (livePos.stopLoss && px <= livePos.stopLoss) {
+        triggerReason = livePos.breakevenMoved ? '7×24 触发追踪/保本止盈' : '7×24 触发硬止损';
+      } else if (livePos.takeProfit && px >= livePos.takeProfit) {
+        triggerReason = '7×24 触发目标止盈';
+      }
+    } else {
+      if (livePos.stopLoss && px >= livePos.stopLoss) {
+        triggerReason = livePos.breakevenMoved ? '7×24 触发空单追踪/保本' : '7×24 触发空单止损';
+      } else if (livePos.takeProfit && px <= livePos.takeProfit) {
+        triggerReason = '7×24 触发空单止盈';
+      }
     }
     if (!triggerReason) continue;
 
     const { account: nextAcct, closed } = closePaperPositionOnAccount(
       currentAcct,
-      pos.id,
+      livePos.id,
       px,
       10,
       triggerReason

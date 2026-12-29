@@ -117,3 +117,87 @@ export async function clearServerSignalEvents(): Promise<void> {
     throw new Error(`清除后台日志失败 (HTTP ${res.status})`);
   }
 }
+
+export type CryptoAlphaTag =
+  | 'short_squeeze'
+  | 'momentum_breakout'
+  | 'crowded_long'
+  | 'oversold_flush'
+  | 'neutral';
+
+export interface CryptoScannerItem {
+  symbol: string;
+  markPrice: number;
+  lastPrice: number;
+  change24hPct: number;
+  fundingRate: number;
+  fundingPct: number;
+  fundingAnnualizedPct: number;
+  nextFundingTime: number;
+  openInterestUsd: number;
+  volume24hUsd: number;
+  oiToVol: number;
+  tag: CryptoAlphaTag;
+  tagLabel: string;
+  alphaScore: number;
+  rationale: string;
+  provider?: string;
+}
+
+export interface CryptoScannerResponse {
+  provider: string;
+  scannedAt: number;
+  totalTracked: number;
+  items: CryptoScannerItem[];
+}
+
+export async function fetchCryptoAlphaScanner(refresh = false): Promise<CryptoScannerResponse> {
+  const res = await fetch(`/api/crypto/scanner${refresh ? '?refresh=1' : ''}`, {
+    credentials: 'same-origin',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `扫描失败 (HTTP ${res.status})`);
+  }
+  return data as CryptoScannerResponse;
+}
+
+export interface QuantReviewResponse {
+  report: string;
+  model: string;
+  provider: string;
+  stats: {
+    totalClosed: number;
+    winRatePct: number;
+    profitFactor: number;
+    netPnl: number;
+    avgWinPct: number;
+    avgLossPct: number;
+  };
+}
+
+export async function requestAITradeReview(params: {
+  source: 'paper' | 'backtest';
+  symbol?: string;
+  timeframe?: string;
+  trades?: Array<{
+    side: string;
+    entryPrice: number;
+    exitPrice: number;
+    pnl: number;
+    pnlPct: number;
+    exitReason: string;
+  }>;
+}): Promise<QuantReviewResponse> {
+  const res = await fetch('/api/quant/review', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `AI 复盘失败 (HTTP ${res.status})`);
+  }
+  return data as QuantReviewResponse;
+}

@@ -28,6 +28,17 @@ export interface StrategyConfig {
   stopLossPct: number; // 0 = disabled
   takeProfitPct: number; // 0 = disabled
   allowShort: boolean;
+  // Pro Crypto Edge Filters & Dynamic Risk Management
+  confirmClose?: boolean; // Server 7x24 evaluates closed bar to prevent wick repainting
+  trendFilterPeriod?: number; // 0 = off, e.g. 50 / 100 / 200 EMA trend filter
+  volumeFilterRatio?: number; // 0 = off, e.g. 1.5 = require vol >= 1.5x MA20
+  useAtrStops?: boolean; // Use ATR(14) dynamic SL/TP instead of fixed %
+  atrPeriod?: number; // default 14
+  atrSlMult?: number; // default 2.0
+  atrTpMult?: number; // default 4.0
+  breakevenAt1R?: boolean; // Move SL to entry once unrealized >= 1R
+  trailingStopPct?: number; // 0 = off, e.g. 2.5% trailing stop from peak
+  riskPerTradePct?: number; // 0 = fixed positionPct, e.g. 1.5 = risk max 1.5% equity per trade
 }
 
 export const DEFAULT_STRATEGY_CONFIG: StrategyConfig = {
@@ -50,6 +61,16 @@ export const DEFAULT_STRATEGY_CONFIG: StrategyConfig = {
   stopLossPct: 3,
   takeProfitPct: 6,
   allowShort: false,
+  confirmClose: true,
+  trendFilterPeriod: 0,
+  volumeFilterRatio: 0,
+  useAtrStops: false,
+  atrPeriod: 14,
+  atrSlMult: 2,
+  atrTpMult: 4,
+  breakevenAt1R: false,
+  trailingStopPct: 0,
+  riskPerTradePct: 0,
 };
 
 export interface StrategyMeta {
@@ -131,12 +152,25 @@ export interface BacktestMetrics {
   avgTradePct: number;
 }
 
+export interface WalkForwardSummary {
+  splitTime: number;
+  inSampleTrades: number;
+  outOfSampleTrades: number;
+  inSampleWinRate: number;
+  outOfSampleWinRate: number;
+  inSamplePnlPct: number;
+  outOfSamplePnlPct: number;
+  verdict: 'robust' | 'caution' | 'overfit' | 'insufficient';
+  label: string;
+}
+
 export interface BacktestResult {
   metrics: BacktestMetrics;
   trades: BacktestTrade[];
   equityCurve: EquityPoint[];
   markers: ChartSignalMarker[];
   latestSignal: 'buy' | 'sell' | 'hold';
+  walkForward?: WalkForwardSummary;
 }
 
 // Paper Trading Ledger Models (Persisted per Google Account)
@@ -149,6 +183,13 @@ export interface PaperPosition {
   entryPrice: number;
   stopLoss?: number;
   takeProfit?: number;
+  initialRisk?: number;
+  breakevenAt1R?: boolean;
+  breakevenMoved?: boolean;
+  trailingStopPct?: number;
+  highestPrice?: number;
+  lowestPrice?: number;
+  atrAtEntry?: number;
   openedAt: number;
   source: 'manual' | 'strategy';
 }
@@ -185,6 +226,30 @@ export const DEFAULT_PAPER_ACCOUNT: PaperAccountState = {
   positions: [],
   history: [],
 };
+
+export function calculateATR(candles: Candle[], period = 14): Map<number, number> {
+  const map = new Map<number, number>();
+  if (candles.length <= period) return map;
+  const trs: number[] = [];
+  for (let i = 1; i < candles.length; i++) {
+    const cur = candles[i];
+    const prevClose = candles[i - 1].close;
+    const tr = Math.max(
+      cur.high - cur.low,
+      Math.abs(cur.high - prevClose),
+      Math.abs(cur.low - prevClose)
+    );
+    trs.push(tr);
+  }
+  if (trs.length < period) return map;
+  let atr = trs.slice(0, period).reduce((s, v) => s + v, 0) / period;
+  map.set(candles[period].time, atr);
+  for (let i = period; i < trs.length; i++) {
+    atr = (atr * (period - 1) + trs[i]) / period;
+    map.set(candles[i + 1].time, atr);
+  }
+  return map;
+}
 
 export function calculateRSI(candles: Candle[], period = 14): Map<number, number> {
   const map = new Map<number, number>();
@@ -369,6 +434,19 @@ export function runBacktest(
   const feeRate = Math.max(0, cfg.feeBps) / 10000;
   const slipRate = Math.max(0, cfg.slippageBps) / 10000;
   const posFrac = Math.min(1, Math.max(0.05, (cfg.positionPct || 100) / 100));
+  const trendPeriod = Math.max(0, Math.round(Number(cfg.trendFilterPeriod) || 0));
+  const trendMap =
+    trendPeriod > 0
+      ? new Map(calculateEMA(candles, trendPeriod).map((p) => [p.time, p.value]))
+      : null;
+  const volRatioReq = Math.max(0, Number(cfg.volumeFilterRatio) || 0);
+  const atrPeriod = Math.max(2, Math.round(Number(cfg.atrPeriod) || 14));
+  const atrMap = cfg.useAtrStops ? calculateATR(candles, atrPeriod) : null;
+  const atrSlMult = Math.max(0.2, Number(cfg.atrSlMult) || 2);
+  const atrTpMult = Math.max(0, Number(cfg.atrTpMult) || 4);
+  const trailingPct = Math.max(0, Number(cfg.trailingStopPct) || 0);
+  const breakevenAt1R = Boolean(cfg.breakevenAt1R);
+  const riskPerTradePct = Math.max(0, Number(cfg.riskPerTradePct) || 0);
 
   let cash = initialCapital;
   type OpenPos = {
@@ -378,6 +456,12 @@ export function runBacktest(
     entryTime: number;
     entryFee: number;
     marginUsed: number;
+    stopLoss: number;
+    takeProfit: number;
+    initialRisk: number;
+    breakevenMoved: boolean;
+    highestPrice: number;
+    lowestPrice: number;
   };
   const book: { pos: OpenPos | null } = { pos: null };
 
@@ -430,7 +514,9 @@ export function runBacktest(
 
     const reasonLabel =
       reason === 'stop_loss'
-        ? '止损'
+        ? pos.breakevenMoved
+          ? '追踪/保本'
+          : '止损'
         : reason === 'take_profit'
         ? '止盈'
         : reason === 'eod'
@@ -443,17 +529,52 @@ export function runBacktest(
       time: exitTime,
       position: pos.side === 'long' ? 'aboveBar' : 'belowBar',
       shape: pos.side === 'long' ? 'arrowDown' : 'arrowUp',
-      color: reason === 'take_profit' ? colors.up : colors.down,
+      color: reason === 'take_profit' || netPnl >= 0 ? colors.up : colors.down,
       text: `${reasonLabel} ${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%`,
     });
 
     book.pos = null;
   };
 
-  const openPosition = (side: 'long' | 'short', rawPrice: number, time: number) => {
-    const budget = cash * posFrac;
-    if (budget <= 1 || rawPrice <= 0) return;
+  const openPosition = (side: 'long' | 'short', rawPrice: number, time: number, barAtr?: number) => {
+    const maxBudget = cash * posFrac;
+    if (maxBudget <= 1 || rawPrice <= 0) return;
     const execPrice = side === 'long' ? rawPrice * (1 + slipRate) : rawPrice * (1 - slipRate);
+
+    // Compute initial SL/TP (ATR dynamic or fixed %)
+    let stopLoss = 0;
+    let takeProfit = 0;
+    if (cfg.useAtrStops && barAtr && barAtr > 0) {
+      stopLoss = side === 'long' ? execPrice - barAtr * atrSlMult : execPrice + barAtr * atrSlMult;
+      if (atrTpMult > 0) {
+        takeProfit =
+          side === 'long' ? execPrice + barAtr * atrTpMult : execPrice - barAtr * atrTpMult;
+      }
+    } else {
+      if (cfg.stopLossPct > 0) {
+        stopLoss =
+          side === 'long'
+            ? execPrice * (1 - cfg.stopLossPct / 100)
+            : execPrice * (1 + cfg.stopLossPct / 100);
+      }
+      if (cfg.takeProfitPct > 0) {
+        takeProfit =
+          side === 'long'
+            ? execPrice * (1 + cfg.takeProfitPct / 100)
+            : execPrice * (1 - cfg.takeProfitPct / 100);
+      }
+    }
+    if (stopLoss < 0) stopLoss = 0;
+    const initialRisk = stopLoss > 0 ? Math.abs(execPrice - stopLoss) : 0;
+
+    // Optional risk-per-trade position sizing (caps loss at riskPerTradePct of equity)
+    let budget = maxBudget;
+    if (riskPerTradePct > 0 && initialRisk > 0) {
+      const riskUsd = cash * (riskPerTradePct / 100);
+      const riskNotional = (riskUsd / initialRisk) * execPrice;
+      budget = Math.min(maxBudget, Math.max(10, riskNotional * (1 + feeRate)));
+    }
+
     // Reserve fee inside budget so cash never dips negative
     const notional = budget / (1 + feeRate);
     const entryFee = notional * feeRate;
@@ -469,6 +590,12 @@ export function runBacktest(
       entryTime: time,
       entryFee,
       marginUsed: notional,
+      stopLoss,
+      takeProfit,
+      initialRisk,
+      breakevenMoved: false,
+      highestPrice: execPrice,
+      lowestPrice: execPrice,
     };
 
     markers.push({
@@ -484,42 +611,75 @@ export function runBacktest(
     const c = candles[i];
     const sig = signals[i];
 
-    // 1. Check intra-bar Stop Loss & Take Profit first if in a position
+    // 1. Check intra-bar Stop Loss, Take Profit, 1R Breakeven & Trailing Stop if in a position
     if (book.pos) {
       const p = book.pos;
       if (p.side === 'long') {
-        const slPrice = cfg.stopLossPct > 0 ? p.entryPrice * (1 - cfg.stopLossPct / 100) : 0;
-        const tpPrice = cfg.takeProfitPct > 0 ? p.entryPrice * (1 + cfg.takeProfitPct / 100) : 0;
-        if (slPrice > 0 && c.low <= slPrice) {
-          closePosition(slPrice, c.time, 'stop_loss');
-        } else if (tpPrice > 0 && c.high >= tpPrice) {
-          closePosition(tpPrice, c.time, 'take_profit');
+        if (c.high > p.highestPrice) p.highestPrice = c.high;
+        if (breakevenAt1R && !p.breakevenMoved && p.initialRisk > 0 && c.high >= p.entryPrice + p.initialRisk) {
+          p.stopLoss = Math.max(p.stopLoss, p.entryPrice);
+          p.breakevenMoved = true;
+        }
+        if (trailingPct > 0) {
+          const trailSl = p.highestPrice * (1 - trailingPct / 100);
+          if (trailSl > p.stopLoss) {
+            p.stopLoss = trailSl;
+            if (trailSl >= p.entryPrice) p.breakevenMoved = true;
+          }
+        }
+        if (p.stopLoss > 0 && c.low <= p.stopLoss) {
+          closePosition(p.stopLoss, c.time, 'stop_loss');
+        } else if (p.takeProfit > 0 && c.high >= p.takeProfit) {
+          closePosition(p.takeProfit, c.time, 'take_profit');
         }
       } else {
-        const slPrice = cfg.stopLossPct > 0 ? p.entryPrice * (1 + cfg.stopLossPct / 100) : 0;
-        const tpPrice = cfg.takeProfitPct > 0 ? p.entryPrice * (1 - cfg.takeProfitPct / 100) : 0;
-        if (slPrice > 0 && c.high >= slPrice) {
-          closePosition(slPrice, c.time, 'stop_loss');
-        } else if (tpPrice > 0 && c.low <= tpPrice) {
-          closePosition(tpPrice, c.time, 'take_profit');
+        if (c.low < p.lowestPrice) p.lowestPrice = c.low;
+        if (breakevenAt1R && !p.breakevenMoved && p.initialRisk > 0 && c.low <= p.entryPrice - p.initialRisk) {
+          p.stopLoss = p.stopLoss > 0 ? Math.min(p.stopLoss, p.entryPrice) : p.entryPrice;
+          p.breakevenMoved = true;
+        }
+        if (trailingPct > 0) {
+          const trailSl = p.lowestPrice * (1 + trailingPct / 100);
+          if (p.stopLoss === 0 || trailSl < p.stopLoss) {
+            p.stopLoss = trailSl;
+            if (trailSl <= p.entryPrice) p.breakevenMoved = true;
+          }
+        }
+        if (p.stopLoss > 0 && c.high >= p.stopLoss) {
+          closePosition(p.stopLoss, c.time, 'stop_loss');
+        } else if (p.takeProfit > 0 && c.low <= p.takeProfit) {
+          closePosition(p.takeProfit, c.time, 'take_profit');
         }
       }
     }
+
+    // Compute optional entry filters (EMA trend & Volume surge)
+    const trendVal = trendMap?.get(c.time);
+    let volOk = true;
+    if (volRatioReq > 0 && i >= 20) {
+      let volSum = 0;
+      for (let j = i - 20; j < i; j++) volSum += candles[j].volume;
+      const avgVol = volSum / 20;
+      if (avgVol > 0 && c.volume < avgVol * volRatioReq) volOk = false;
+    }
+    const barAtr = atrMap?.get(c.time);
 
     // 2. Process strategy signal on bar close
     if (sig === 'buy') {
       if (book.pos && book.pos.side === 'short') {
         closePosition(c.close, c.time, 'signal');
       }
-      if (!book.pos) {
-        openPosition('long', c.close, c.time);
+      const trendOk = trendVal === undefined || c.close >= trendVal;
+      if (!book.pos && trendOk && volOk) {
+        openPosition('long', c.close, c.time, barAtr);
       }
     } else if (sig === 'sell') {
       if (book.pos && book.pos.side === 'long') {
         closePosition(c.close, c.time, 'signal');
       }
-      if (!book.pos && cfg.allowShort) {
-        openPosition('short', c.close, c.time);
+      const trendOk = trendVal === undefined || c.close <= trendVal;
+      if (!book.pos && cfg.allowShort && trendOk && volOk) {
+        openPosition('short', c.close, c.time, barAtr);
       }
     }
 
@@ -583,6 +743,33 @@ export function runBacktest(
   // Lightweight Charts requires markers strictly sorted ascending by time
   markers.sort((a, b) => a.time - b.time);
 
+  // 70/30 Walk-Forward Out-of-Sample Split to detect overfitting
+  const splitIdx = Math.floor(candles.length * 0.7);
+  const splitTime = candles[Math.min(candles.length - 1, Math.max(0, splitIdx))].time;
+  const isTrades = trades.filter((t) => t.entryTime < splitTime);
+  const oosTrades = trades.filter((t) => t.entryTime >= splitTime);
+  const isWinRate =
+    isTrades.length > 0 ? (isTrades.filter((t) => t.pnl > 0).length / isTrades.length) * 100 : 0;
+  const oosWinRate =
+    oosTrades.length > 0 ? (oosTrades.filter((t) => t.pnl > 0).length / oosTrades.length) * 100 : 0;
+  const isPnlPct = (isTrades.reduce((s, t) => s + t.pnl, 0) / initialCapital) * 100;
+  const oosPnlPct = (oosTrades.reduce((s, t) => s + t.pnl, 0) / initialCapital) * 100;
+
+  let verdict: WalkForwardSummary['verdict'] = 'insufficient';
+  let label = '样本不足';
+  if (isTrades.length >= 2 && oosTrades.length >= 2) {
+    if (oosPnlPct > 0 && (isPnlPct <= 0 || oosPnlPct >= isPnlPct * 0.15)) {
+      verdict = 'robust';
+      label = '样本外有效';
+    } else if (oosPnlPct >= -1.5) {
+      verdict = 'caution';
+      label = '样本外衰减';
+    } else {
+      verdict = 'overfit';
+      label = '过拟合风险';
+    }
+  }
+
   return {
     metrics: {
       initialCapital,
@@ -604,5 +791,16 @@ export function runBacktest(
     equityCurve,
     markers,
     latestSignal: signals[signals.length - 1] ?? 'hold',
+    walkForward: {
+      splitTime,
+      inSampleTrades: isTrades.length,
+      outOfSampleTrades: oosTrades.length,
+      inSampleWinRate: isWinRate,
+      outOfSampleWinRate: oosWinRate,
+      inSamplePnlPct: isPnlPct,
+      outOfSamplePnlPct: oosPnlPct,
+      verdict,
+      label,
+    },
   };
 }

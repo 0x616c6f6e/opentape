@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Bot,
@@ -7,9 +7,11 @@ import {
   Eye,
   EyeOff,
   Play,
+  Radar,
   RefreshCw,
   RotateCcw,
   Server,
+  Sparkles,
   Trash2,
   TrendingUp,
   Wallet,
@@ -31,12 +33,17 @@ import {
   StrategyId,
 } from '../services/quantEngine';
 import {
+  CryptoAlphaTag,
+  CryptoScannerItem,
   DaemonRuntimeStats,
+  fetchCryptoAlphaScanner,
+  QuantReviewResponse,
+  requestAITradeReview,
   ServerSignalEvent,
   ServerStrategyTask,
 } from '../services/quantDaemonService';
 
-export type QuantDrawerTab = 'backtest' | 'paper' | 'daemon';
+export type QuantDrawerTab = 'backtest' | 'paper' | 'daemon' | 'scanner';
 
 interface QuantLabDrawerProps {
   open: boolean;
@@ -143,6 +150,69 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   const [orderUsd, setOrderUsd] = useState<string>('10000');
   const [orderSlPct, setOrderSlPct] = useState<string>('3');
   const [orderTpPct, setOrderTpPct] = useState<string>('6');
+
+  // Crypto Derivatives Alpha Scanner state
+  const [scannerItems, setScannerItems] = useState<CryptoScannerItem[]>([]);
+  const [scannerProvider, setScannerProvider] = useState<string>('');
+  const [scannerTotal, setScannerTotal] = useState<number>(0);
+  const [scannerLoading, setScannerLoading] = useState<boolean>(false);
+  const [scannerError, setScannerError] = useState<string | null>(null);
+  const [scannerFilter, setScannerFilter] = useState<'all' | CryptoAlphaTag>('all');
+
+  // AI Trade Post-Mortem Review state
+  const [reviewLoading, setReviewLoading] = useState<boolean>(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewResult, setReviewResult] = useState<QuantReviewResponse | null>(null);
+
+  const loadCryptoScanner = async (refresh = false) => {
+    setScannerLoading(true);
+    setScannerError(null);
+    try {
+      const res = await fetchCryptoAlphaScanner(refresh);
+      setScannerItems(res.items || []);
+      setScannerProvider(res.provider || '');
+      setScannerTotal(res.totalTracked || res.items?.length || 0);
+    } catch (err) {
+      setScannerError(err instanceof Error ? err.message : '加密衍生品扫描失败');
+    } finally {
+      setScannerLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (open && activeTab === 'scanner' && scannerItems.length === 0 && !scannerLoading) {
+      void loadCryptoScanner(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, activeTab]);
+
+  const handleRunAIReview = async (source: 'paper' | 'backtest') => {
+    setReviewLoading(true);
+    setReviewError(null);
+    try {
+      const res = await requestAITradeReview({
+        source,
+        symbol,
+        timeframe,
+        trades:
+          source === 'backtest'
+            ? backtestResult.trades.map((t) => ({
+                side: t.side,
+                entryPrice: t.entryPrice,
+                exitPrice: t.exitPrice,
+                pnl: t.pnl,
+                pnlPct: t.pnlPct,
+                exitReason: t.exitReason,
+              }))
+            : undefined,
+      });
+      setReviewResult(res);
+    } catch (err) {
+      setReviewError(err instanceof Error ? err.message : 'AI 复盘失败');
+    } finally {
+      setReviewLoading(false);
+    }
+  };
 
   const info = useMemo(() => getSymbolInfo(symbol, market), [symbol, market]);
 
@@ -261,6 +331,19 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
             <span>7×24 后台引擎</span>
             <span className="tv-quant-tab-meta">
               {serverTasks.filter((t) => t.enabled).length}/{serverTasks.length} 运行
+            </span>
+          </button>
+
+          <button
+            className={`tv-quant-tab ${activeTab === 'scanner' ? 'active' : ''}`}
+            onClick={() => onChangeTab('scanner')}
+          >
+            <Radar size={13} />
+            <span>加密衍生品雷达</span>
+            <span className="tv-quant-tab-meta">
+              {scannerItems.filter((i) => i.tag !== 'neutral').length > 0
+                ? `${scannerItems.filter((i) => i.tag !== 'neutral').length} 异动`
+                : '费率·OI'}
             </span>
           </button>
         </div>
@@ -502,6 +585,131 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
             </label>
           </div>
 
+          {/* Pro Crypto Edge Filters & Dynamic Risk Strip */}
+          <div
+            className="tv-quant-params"
+            style={{ paddingTop: 4, paddingBottom: 5, borderTop: '1px dashed var(--border)' }}
+          >
+            <label
+              className="tv-qparam-check"
+              title="7×24 后台仅使用已收盘 K 线触发信号，避免盘中插针假突破"
+            >
+              <input
+                type="checkbox"
+                checked={strategyConfig.confirmClose !== false}
+                onChange={(e) => onUpdateStrategy({ confirmClose: e.target.checked })}
+              />
+              <span>收盘确认</span>
+            </label>
+
+            <label className="tv-qparam" title="仅顺大趋势方向开仓（收盘需站上/跌破该 EMA）">
+              <span>趋势过滤</span>
+              <select
+                className="tv-slot-provider-select"
+                style={{ height: 22, fontSize: 11 }}
+                value={strategyConfig.trendFilterPeriod || 0}
+                onChange={(e) => onUpdateStrategy({ trendFilterPeriod: Number(e.target.value) || 0 })}
+              >
+                <option value={0}>关闭</option>
+                <option value={50}>EMA50</option>
+                <option value={100}>EMA100</option>
+                <option value={200}>EMA200</option>
+              </select>
+            </label>
+
+            <label className="tv-qparam" title="开仓 K 线成交量必须大于 20 周期均量的指定倍数">
+              <span>量比≥</span>
+              <select
+                className="tv-slot-provider-select"
+                style={{ height: 22, fontSize: 11 }}
+                value={strategyConfig.volumeFilterRatio || 0}
+                onChange={(e) => onUpdateStrategy({ volumeFilterRatio: Number(e.target.value) || 0 })}
+              >
+                <option value={0}>关闭</option>
+                <option value={1.2}>1.2x</option>
+                <option value={1.5}>1.5x</option>
+                <option value={2}>2.0x</option>
+              </select>
+            </label>
+
+            <label className="tv-qparam-check" title="按 ATR(14) 波动率动态计算止损止盈距离">
+              <input
+                type="checkbox"
+                checked={Boolean(strategyConfig.useAtrStops)}
+                onChange={(e) => onUpdateStrategy({ useAtrStops: e.target.checked })}
+              />
+              <span>ATR止损</span>
+            </label>
+
+            {strategyConfig.useAtrStops && (
+              <>
+                <label className="tv-qparam">
+                  <span>SL×ATR</span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    min={0.5}
+                    max={8}
+                    value={strategyConfig.atrSlMult ?? 2}
+                    onChange={(e) =>
+                      onUpdateStrategy({ atrSlMult: Math.max(0.5, Number(e.target.value) || 2) })
+                    }
+                  />
+                </label>
+                <label className="tv-qparam">
+                  <span>TP×ATR</span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    min={0}
+                    max={15}
+                    value={strategyConfig.atrTpMult ?? 4}
+                    onChange={(e) =>
+                      onUpdateStrategy({ atrTpMult: Math.max(0, Number(e.target.value) || 0) })
+                    }
+                  />
+                </label>
+              </>
+            )}
+
+            <label className="tv-qparam-check" title="浮盈达到 1 倍止损风险(1R)时自动将止损移至开仓成本价">
+              <input
+                type="checkbox"
+                checked={Boolean(strategyConfig.breakevenAt1R)}
+                onChange={(e) => onUpdateStrategy({ breakevenAt1R: e.target.checked })}
+              />
+              <span>1R移保本</span>
+            </label>
+
+            <label className="tv-qparam" title="移动追踪止盈回撤百分比（0=关闭）">
+              <span>移动止盈%</span>
+              <input
+                type="number"
+                step={0.5}
+                min={0}
+                max={30}
+                value={strategyConfig.trailingStopPct ?? 0}
+                onChange={(e) =>
+                  onUpdateStrategy({ trailingStopPct: Math.max(0, Number(e.target.value) || 0) })
+                }
+              />
+            </label>
+
+            <label className="tv-qparam" title="单笔最大风险占总资金百分比（按止损距离自动算仓位，0=固定比例）">
+              <span>风险仓位%</span>
+              <input
+                type="number"
+                step={0.5}
+                min={0}
+                max={10}
+                value={strategyConfig.riskPerTradePct ?? 0}
+                onChange={(e) =>
+                  onUpdateStrategy({ riskPerTradePct: Math.max(0, Number(e.target.value) || 0) })
+                }
+              />
+            </label>
+          </div>
+
           {/* KPI Strip */}
           <div className="tv-quant-kpis tabular-nums">
             <div className="tv-qkpi">
@@ -538,11 +746,35 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                 {m.sharpeRatio.toFixed(2)} · ${m.totalFees.toFixed(1)}
               </span>
             </div>
+            {backtestResult.walkForward && (
+              <div
+                className="tv-qkpi"
+                title={`前70%样本内: ${backtestResult.walkForward.inSamplePnlPct.toFixed(
+                  1
+                )}% (${backtestResult.walkForward.inSampleTrades}笔) | 后30%样本外: ${backtestResult.walkForward.outOfSamplePnlPct.toFixed(
+                  1
+                )}% (${backtestResult.walkForward.outOfSampleTrades}笔)`}
+              >
+                <span className="tv-qkpi-lbl">样本外验证 (70/30)</span>
+                <span
+                  className={`tv-qkpi-val ${
+                    backtestResult.walkForward.verdict === 'robust'
+                      ? 'text-up'
+                      : backtestResult.walkForward.verdict === 'overfit'
+                      ? 'text-down'
+                      : ''
+                  }`}
+                >
+                  {backtestResult.walkForward.label} ({backtestResult.walkForward.outOfSamplePnlPct >= 0 ? '+' : ''}
+                  {backtestResult.walkForward.outOfSamplePnlPct.toFixed(1)}%)
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Sub-view Switcher: Equity Curve vs Trades List */}
           <div className="tv-quant-subbar">
-            <div style={{ display: 'inline-flex', gap: 6 }}>
+            <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
               <button
                 className={`tv-wl-chip ${btView === 'equity' ? 'active' : ''}`}
                 onClick={() => setBtView('equity')}
@@ -555,11 +787,62 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               >
                 逐笔成交 ({backtestResult.trades.length})
               </button>
+              <button
+                className="tv-btn"
+                style={{ height: 22, fontSize: 11, padding: '0 8px' }}
+                disabled={reviewLoading || backtestResult.trades.length === 0}
+                onClick={() => void handleRunAIReview('backtest')}
+                title="使用已配置的 AI (L3/L2) 诊断当前回测结果并给出参数优化建议"
+              >
+                <Sparkles size={11} />
+                <span>{reviewLoading ? 'AI 复盘中...' : 'AI 复盘回测'}</span>
+              </button>
             </div>
             <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
               {activeStrategyMeta.desc} · 含滑点 {strategyConfig.slippageBps}bps
             </span>
           </div>
+
+          {(reviewError || reviewResult) && activeTab === 'backtest' && (
+            <div
+              style={{
+                margin: '4px 10px',
+                padding: '8px 10px',
+                borderRadius: 6,
+                border: '1px solid var(--border)',
+                background: 'var(--bg-panel)',
+                fontSize: 12,
+                lineHeight: 1.55,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                <span style={{ fontWeight: 700, color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Sparkles size={12} />
+                  <span>
+                    AI 交易复盘诊断
+                    {reviewResult ? ` (${reviewResult.provider} · ${reviewResult.model})` : ''}
+                  </span>
+                </span>
+                <button
+                  className="tv-btn tv-btn-icon"
+                  style={{ width: 20, height: 20 }}
+                  onClick={() => {
+                    setReviewResult(null);
+                    setReviewError(null);
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+              {reviewError ? (
+                <div className="text-down">{reviewError}</div>
+              ) : (
+                <div style={{ whiteSpace: 'pre-wrap', maxHeight: 160, overflowY: 'auto' }}>
+                  {reviewResult?.report}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="tv-quant-scroll">
             {btView === 'equity' ? (
@@ -799,8 +1082,18 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                 </strong>
               </div>
               <button
-                className="tv-btn"
+                className="tv-btn active"
                 style={{ height: 24, fontSize: 11, marginLeft: 'auto' }}
+                disabled={reviewLoading}
+                onClick={() => void handleRunAIReview('paper')}
+                title="调用 AI 分析模拟盘已平仓交易，诊断亏损原因与参数优化建议"
+              >
+                <Sparkles size={11} />
+                <span>{reviewLoading ? '复盘中...' : 'AI 复盘'}</span>
+              </button>
+              <button
+                className="tv-btn"
+                style={{ height: 24, fontSize: 11 }}
                 onClick={onResetPaperAccount}
                 title="清空持仓并将模拟盘重置为 $100,000"
               >
@@ -808,6 +1101,47 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                 <span>重置</span>
               </button>
             </div>
+
+            {(reviewError || reviewResult) && activeTab === 'paper' && (
+              <div
+                style={{
+                  margin: '4px 10px',
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  border: '1px solid var(--border)',
+                  background: 'var(--bg-panel)',
+                  fontSize: 12,
+                  lineHeight: 1.55,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <span style={{ fontWeight: 700, color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <Sparkles size={12} />
+                    <span>
+                      AI 模拟盘深度复盘
+                      {reviewResult ? ` (${reviewResult.provider} · ${reviewResult.model})` : ''}
+                    </span>
+                  </span>
+                  <button
+                    className="tv-btn tv-btn-icon"
+                    style={{ width: 20, height: 20 }}
+                    onClick={() => {
+                      setReviewResult(null);
+                      setReviewError(null);
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+                {reviewError ? (
+                  <div className="text-down">{reviewError}</div>
+                ) : (
+                  <div style={{ whiteSpace: 'pre-wrap', maxHeight: 150, overflowY: 'auto' }}>
+                    {reviewResult?.report}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="tv-quant-subbar" style={{ padding: '4px 10px' }}>
               <div style={{ display: 'inline-flex', gap: 6 }}>
@@ -889,6 +1223,16 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                               {pos.stopLoss
                                 ? formatPrice(pos.stopLoss, pInfo.pricePrecision)
                                 : '-'}
+                              {pos.breakevenMoved && (
+                                <span style={{ marginLeft: 4, color: '#26a69a', fontWeight: 600 }}>
+                                  保本✓
+                                </span>
+                              )}
+                              {!pos.breakevenMoved && pos.trailingStopPct ? (
+                                <span style={{ marginLeft: 4, color: '#f59e0b' }}>
+                                  追踪{pos.trailingStopPct}%
+                                </span>
+                              ) : null}
                             </td>
                             <td
                               style={{ textAlign: 'right', fontWeight: 700 }}
@@ -1254,6 +1598,141 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                 </table>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: CRYPTO DERIVATIVES ALPHA SCANNER */}
+      {activeTab === 'scanner' && (
+        <div className="tv-quant-body">
+          <div className="tv-quant-subbar" style={{ padding: '6px 10px' }}>
+            <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              {(
+                [
+                  { id: 'all', label: '全部高流动' },
+                  { id: 'short_squeeze', label: '🔥 逼空预警' },
+                  { id: 'momentum_breakout', label: '⚡ 资金突破' },
+                  { id: 'crowded_long', label: '⚠️ 多头过热' },
+                  { id: 'oversold_flush', label: '🧊 超跌极值' },
+                ] as Array<{ id: 'all' | CryptoAlphaTag; label: string }>
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  className={`tv-wl-chip ${scannerFilter === f.id ? 'active' : ''}`}
+                  onClick={() => setScannerFilter(f.id)}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+              <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                {scannerProvider
+                  ? `数据源: ${scannerProvider.toUpperCase()} 永续 · 已扫 ${scannerTotal} 活跃合约`
+                  : '实时扫描永续合约资金费率、持仓量 OI 与动量异动'}
+              </span>
+              <button
+                className="tv-btn active"
+                style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                disabled={scannerLoading}
+                onClick={() => void loadCryptoScanner(true)}
+              >
+                <RefreshCw size={11} />
+                <span>{scannerLoading ? '扫描中...' : '刷新扫描'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="tv-quant-scroll">
+            {scannerError ? (
+              <div className="tv-quant-empty text-down">{scannerError}</div>
+            ) : scannerLoading && scannerItems.length === 0 ? (
+              <div className="tv-quant-empty">正在扫描全市场永续合约资金费率与持仓量...</div>
+            ) : (
+              (() => {
+                const filtered =
+                  scannerFilter === 'all'
+                    ? scannerItems
+                    : scannerItems.filter((it) => it.tag === scannerFilter);
+                if (filtered.length === 0) {
+                  return (
+                    <div className="tv-quant-empty">
+                      当前过滤条件下暂无异动合约（可切换「全部高流动」查看所有活跃币种）
+                    </div>
+                  );
+                }
+                return (
+                  <table className="tv-quant-table tabular-nums">
+                    <thead>
+                      <tr>
+                        <th>合约标的</th>
+                        <th>标记价</th>
+                        <th>24h 涨跌</th>
+                        <th>资金费率 (8h / 年化)</th>
+                        <th>未平仓 OI</th>
+                        <th>24h 成交额</th>
+                        <th>Alpha 评分</th>
+                        <th>结构异动信号</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filtered.map((item) => {
+                        const fmtM = (usd: number) =>
+                          usd >= 1e9
+                            ? `$${(usd / 1e9).toFixed(2)}B`
+                            : `$${(usd / 1e6).toFixed(1)}M`;
+                        return (
+                          <tr key={item.symbol}>
+                            <td>
+                              <button
+                                className="tv-slot-link-btn"
+                                style={{ fontWeight: 700 }}
+                                onClick={() => onSelectSymbol(item.symbol, 'crypto')}
+                                title="点击切换主图查看该标的 K 线"
+                              >
+                                {item.symbol.replace(/USDT$/, '/USDT')}
+                              </button>
+                            </td>
+                            <td>
+                              {item.markPrice >= 100
+                                ? item.markPrice.toFixed(2)
+                                : item.markPrice >= 1
+                                ? item.markPrice.toFixed(4)
+                                : item.markPrice.toFixed(6)}
+                            </td>
+                            <td className={item.change24hPct >= 0 ? 'text-up' : 'text-down'}>
+                              {item.change24hPct >= 0 ? '+' : ''}
+                              {item.change24hPct.toFixed(2)}%
+                            </td>
+                            <td
+                              className={
+                                item.fundingPct <= -0.015
+                                  ? 'text-up'
+                                  : item.fundingPct >= 0.04
+                                  ? 'text-down'
+                                  : ''
+                              }
+                            >
+                              {item.fundingPct >= 0 ? '+' : ''}
+                              {item.fundingPct.toFixed(4)}% ({item.fundingAnnualizedPct >= 0 ? '+' : ''}
+                              {item.fundingAnnualizedPct.toFixed(0)}%)
+                            </td>
+                            <td>{fmtM(item.openInterestUsd)}</td>
+                            <td>{fmtM(item.volume24hUsd)}</td>
+                            <td style={{ fontWeight: 700 }}>{item.alphaScore}</td>
+                            <td style={{ fontSize: 11.5 }}>
+                              <span style={{ fontWeight: 600, marginRight: 6 }}>{item.tagLabel}</span>
+                              <span style={{ color: 'var(--text-secondary)' }}>{item.rationale}</span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                );
+              })()
+            )}
           </div>
         </div>
       )}

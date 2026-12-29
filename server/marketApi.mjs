@@ -2434,6 +2434,223 @@ export async function screenNewsWithJevForVault(vault, article) {
   };
 }
 
+let cryptoScannerCache = { ts: 0, provider: '', items: [] };
+
+function classifyCryptoDerivativeItem(raw) {
+  const fundingRate = Number(raw.fundingRate) || 0;
+  const fundingPct = fundingRate * 100; // per 8h in %
+  const fundingAnnualizedPct = fundingPct * 3 * 365;
+  const change24hPct = Number(raw.change24hPct) || 0;
+  const openInterestUsd = Number(raw.openInterestUsd) || 0;
+  const volume24hUsd = Number(raw.volume24hUsd) || 0;
+  const oiToVol = volume24hUsd > 0 ? openInterestUsd / volume24hUsd : 0;
+
+  let tag = 'neutral';
+  let tagLabel = '常态观望';
+  let rationale = '资金费率与涨跌幅处于常态区间';
+  let score = 40;
+
+  if (fundingPct <= -0.015 && change24hPct >= -2.5) {
+    tag = 'short_squeeze';
+    tagLabel = '🔥 逼空预警';
+    score = Math.min(98, Math.round(70 + Math.abs(fundingPct) * 400 + Math.max(0, change24hPct) * 2));
+    rationale = `空头费率 ${fundingPct.toFixed(4)}%/8h（年化 ${fundingAnnualizedPct.toFixed(
+      0
+    )}%），价格拒绝下跌，空头拥挤易触发轧空`;
+  } else if (change24hPct >= 4.0 && fundingPct < 0.035 && volume24hUsd >= 40_000_000) {
+    tag = 'momentum_breakout';
+    tagLabel = '⚡ 资金突破';
+    score = Math.min(95, Math.round(65 + Math.min(20, change24hPct * 1.8) + Math.min(10, oiToVol * 10)));
+    rationale = `24h 放量上涨 +${change24hPct.toFixed(2)}% 且费率温和（${fundingPct.toFixed(
+      4
+    )}%），未出现多头过热`;
+  } else if (fundingPct >= 0.04) {
+    tag = 'crowded_long';
+    tagLabel = '⚠️ 多头过热';
+    score = Math.min(92, Math.round(65 + fundingPct * 350));
+    rationale = `正费率偏高 ${fundingPct.toFixed(4)}%/8h（年化 +${fundingAnnualizedPct.toFixed(
+      0
+    )}%），杠杆多头拥挤，警惕回调/插针杀多`;
+  } else if (change24hPct <= -6.0 && fundingPct <= 0.005) {
+    tag = 'oversold_flush';
+    tagLabel = '🧊 超跌极值';
+    score = Math.min(90, Math.round(62 + Math.min(25, Math.abs(change24hPct) * 2)));
+    rationale = `24h 急跌 ${change24hPct.toFixed(2)}% 且费率转凉，关注右侧放量止跌反弹机会`;
+  } else {
+    score = Math.min(60, Math.round(35 + Math.min(15, Math.abs(change24hPct) * 2) + Math.min(10, oiToVol * 8)));
+  }
+
+  return {
+    symbol: raw.symbol,
+    markPrice: Number(raw.markPrice) || Number(raw.lastPrice) || 0,
+    lastPrice: Number(raw.lastPrice) || Number(raw.markPrice) || 0,
+    change24hPct,
+    fundingRate,
+    fundingPct,
+    fundingAnnualizedPct,
+    nextFundingTime: Number(raw.nextFundingTime) || 0,
+    openInterestUsd,
+    volume24hUsd,
+    oiToVol,
+    tag,
+    tagLabel,
+    alphaScore: score,
+    rationale,
+  };
+}
+
+async function fetchCryptoScannerFromBybit(proxyCfg) {
+  const text = await safeFetchText(
+    'https://api.bybit.com/v5/market/tickers?category=linear',
+    { Accept: 'application/json' },
+    { retries: 0, proxyCfg, timeoutMs: 9000 }
+  );
+  const json = JSON.parse(text || '{}');
+  const list = json?.result?.list;
+  if (json.retCode !== 0 || !Array.isArray(list)) {
+    throw new Error(json.retMsg || 'Bybit Linear 拉取失败');
+  }
+  return list
+    .filter((item) => typeof item?.symbol === 'string' && item.symbol.endsWith('USDT'))
+    .map((item) =>
+      classifyCryptoDerivativeItem({
+        symbol: item.symbol,
+        lastPrice: parseFloat(item.lastPrice),
+        markPrice: parseFloat(item.markPrice || item.lastPrice),
+        change24hPct: (parseFloat(item.price24hPcnt) || 0) * 100,
+        fundingRate: parseFloat(item.fundingRate) || 0,
+        nextFundingTime: Number(item.nextFundingTime) || 0,
+        openInterestUsd: parseFloat(item.openInterestValue) || 0,
+        volume24hUsd: parseFloat(item.turnover24h) || 0,
+      })
+    );
+}
+
+async function fetchCryptoScannerFromGate(proxyCfg) {
+  const text = await safeFetchText(
+    'https://api.gateio.ws/api/v4/futures/usdt/tickers',
+    { Accept: 'application/json' },
+    { retries: 0, proxyCfg, timeoutMs: 9000 }
+  );
+  const list = JSON.parse(text || '[]');
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new Error('Gate.io Futures 拉取失败');
+  }
+  return list
+    .filter((item) => typeof item?.contract === 'string' && item.contract.endsWith('_USDT'))
+    .map((item) => {
+      const symbol = item.contract.replace('_USDT', 'USDT');
+      const last = parseFloat(item.last) || 0;
+      const mark = parseFloat(item.mark_price) || last;
+      const totalSize = parseFloat(item.total_size) || 0;
+      const mult = parseFloat(item.quanto_multiplier) || 1;
+      const oiUsd = totalSize * mult * mark;
+      return classifyCryptoDerivativeItem({
+        symbol,
+        lastPrice: last,
+        markPrice: mark,
+        change24hPct: parseFloat(item.change_percentage) || 0,
+        fundingRate: parseFloat(item.funding_rate) || 0,
+        nextFundingTime: 0,
+        openInterestUsd: oiUsd,
+        volume24hUsd: parseFloat(item.volume_24h_quote || item.volume_24h_settle) || 0,
+      });
+    });
+}
+
+export async function scanCryptoDerivativesMarket(proxyCfg, { forceRefresh = false } = {}) {
+  const now = Date.now();
+  if (!forceRefresh && cryptoScannerCache.items.length > 0 && now - cryptoScannerCache.ts < 20000) {
+    return {
+      provider: cryptoScannerCache.provider,
+      scannedAt: Math.floor(cryptoScannerCache.ts / 1000),
+      items: cryptoScannerCache.items,
+    };
+  }
+
+  const errors = [];
+  for (const source of [
+    { id: 'bybit', fn: () => fetchCryptoScannerFromBybit(proxyCfg) },
+    { id: 'gate', fn: () => fetchCryptoScannerFromGate(proxyCfg) },
+  ]) {
+    try {
+      const all = await source.fn();
+      const liquid = all.filter((x) => x.volume24hUsd >= 15_000_000 && x.markPrice > 0);
+      liquid.sort((a, b) => {
+        if (b.alphaScore !== a.alphaScore) return b.alphaScore - a.alphaScore;
+        return b.volume24hUsd - a.volume24hUsd;
+      });
+      cryptoScannerCache = { ts: now, provider: source.id, items: liquid };
+      return {
+        provider: source.id,
+        scannedAt: Math.floor(now / 1000),
+        items: liquid,
+      };
+    } catch (err) {
+      errors.push(`${source.id}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  throw new Error(`加密衍生品雷达拉取失败（${errors.join(' | ')}）`);
+}
+
+export async function fetchCryptoDerivativesForVault(symbol, vault) {
+  const clean = String(symbol || '').trim().toUpperCase();
+  if (!clean) return null;
+  const userProxy = getUserProxyConfig(vault || {});
+  try {
+    const scan = await scanCryptoDerivativesMarket(userProxy);
+    const match = scan.items.find((x) => x.symbol === clean);
+    if (match) return { ...match, provider: scan.provider };
+  } catch {
+    // fall through to direct OKX single-pair fetch
+  }
+
+  try {
+    const { base, quote } = splitCryptoPair(clean);
+    const instId = `${base}-${quote}-SWAP`;
+    const [frTxt, oiTxt, tkTxt] = await Promise.all([
+      safeFetchText(
+        `https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`,
+        { Accept: 'application/json' },
+        { retries: 0, proxyCfg: userProxy, timeoutMs: 7000 }
+      ),
+      safeFetchText(
+        `https://www.okx.com/api/v5/public/open-interest?instId=${encodeURIComponent(instId)}`,
+        { Accept: 'application/json' },
+        { retries: 0, proxyCfg: userProxy, timeoutMs: 7000 }
+      ),
+      safeFetchText(
+        `https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(instId)}`,
+        { Accept: 'application/json' },
+        { retries: 0, proxyCfg: userProxy, timeoutMs: 7000 }
+      ),
+    ]);
+    const fr = JSON.parse(frTxt || '{}')?.data?.[0];
+    const oi = JSON.parse(oiTxt || '{}')?.data?.[0];
+    const tk = JSON.parse(tkTxt || '{}')?.data?.[0];
+    if (!tk) return null;
+    const last = parseFloat(tk.last) || 0;
+    const open24h = parseFloat(tk.open24h) || last;
+    const change24hPct = open24h > 0 ? ((last - open24h) / open24h) * 100 : 0;
+    const oiUsd = (parseFloat(oi?.oiCcy) || 0) * last;
+    return {
+      ...classifyCryptoDerivativeItem({
+        symbol: clean,
+        lastPrice: last,
+        markPrice: last,
+        change24hPct,
+        fundingRate: parseFloat(fr?.fundingRate) || 0,
+        nextFundingTime: Number(fr?.nextFundingTime) || 0,
+        openInterestUsd: oiUsd,
+        volume24hUsd: parseFloat(tk.volCcy24h) * last || 0,
+      }),
+      provider: 'okx',
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function ensureStrategyDaemonStarted() {
   startStrategyDaemon({
     fetchCandles: fetchMarketCandlesForVault,
@@ -2441,6 +2658,7 @@ export function ensureStrategyDaemonStarted() {
     callAI: callAIForVault,
     collectNews: collectNewsForVault,
     screenJev: screenNewsWithJevForVault,
+    fetchCryptoDerivatives: fetchCryptoDerivativesForVault,
   });
 }
 
@@ -2928,6 +3146,142 @@ export async function handleApiRequest(req, res) {
       const nextVault = { ...vault, serverEvents: [] };
       saveUserVault(user, nextVault);
       sendJson(200, { ok: true, events: [] });
+      return true;
+    }
+
+    // Crypto Derivatives Alpha Scanner (Funding Rate + Open Interest + Momentum)
+    if (parsed.pathname === '/api/crypto/scanner' && req.method === 'GET') {
+      const force = parsed.searchParams.get('refresh') === '1';
+      const scan = await scanCryptoDerivativesMarket(userProxy, { forceRefresh: force });
+      sendJson(200, {
+        provider: scan.provider,
+        scannedAt: scan.scannedAt,
+        totalTracked: scan.items.length,
+        items: scan.items.slice(0, 40),
+      });
+      return true;
+    }
+
+    // Single Crypto Perpetual Derivatives Snapshot (Funding Rate + OI)
+    if (parsed.pathname === '/api/crypto/derivatives' && req.method === 'GET') {
+      const symbol = (parsed.searchParams.get('symbol') ?? '').trim().toUpperCase();
+      if (!symbol) {
+        sendJson(400, { error: 'Missing symbol' });
+        return true;
+      }
+      const snap = await fetchCryptoDerivativesForVault(symbol, vault);
+      sendJson(200, { symbol, data: snap });
+      return true;
+    }
+
+    // AI Trade Post-Mortem Review (diagnoses paper trading or backtest trades via L3/L2/L1)
+    if (parsed.pathname === '/api/quant/review' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const source = body.source === 'backtest' ? 'backtest' : 'paper';
+      const acct = normalizePaperAccount(vault.preferences?.paperAccount);
+
+      const closedTrades =
+        source === 'backtest' && Array.isArray(body.trades)
+          ? body.trades.slice(0, 60).map((t) => ({
+              symbol: body.symbol || 'CRYPTO',
+              side: t.side || 'long',
+              entryPrice: Number(t.entryPrice) || 0,
+              exitPrice: Number(t.exitPrice) || 0,
+              pnl: Number(t.pnl) || 0,
+              pnlPct: Number(t.pnlPct) || 0,
+              reason: t.exitReason || 'signal',
+            }))
+          : acct.history
+              .filter((h) => h.action === 'close_long' || h.action === 'close_short')
+              .slice(0, 60)
+              .map((h) => ({
+                symbol: h.symbol,
+                side: h.action === 'close_long' ? 'long' : 'short',
+                entryPrice: 0,
+                exitPrice: Number(h.price) || 0,
+                pnl: Number(h.pnl) || 0,
+                pnlPct: Number(h.pnlPct) || 0,
+                reason: h.reason || '',
+              }));
+
+      if (closedTrades.length === 0) {
+        sendJson(400, { error: '暂无已平仓交易记录可供 AI 复盘，请先运行回测或完成至少 1 笔模拟盘平仓' });
+        return true;
+      }
+
+      const wins = closedTrades.filter((t) => t.pnl > 0);
+      const losses = closedTrades.filter((t) => t.pnl <= 0);
+      const grossWin = wins.reduce((s, t) => s + t.pnl, 0);
+      const grossLoss = Math.abs(losses.reduce((s, t) => s + t.pnl, 0));
+      const winRate = (wins.length / closedTrades.length) * 100;
+      const profitFactor = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 99 : 0;
+      const avgWinPct =
+        wins.length > 0 ? wins.reduce((s, t) => s + t.pnlPct, 0) / wins.length : 0;
+      const avgLossPct =
+        losses.length > 0 ? losses.reduce((s, t) => s + t.pnlPct, 0) / losses.length : 0;
+
+      const bySymbol = {};
+      for (const t of closedTrades) {
+        if (!bySymbol[t.symbol]) bySymbol[t.symbol] = { count: 0, pnl: 0, wins: 0 };
+        bySymbol[t.symbol].count += 1;
+        bySymbol[t.symbol].pnl += t.pnl;
+        if (t.pnl > 0) bySymbol[t.symbol].wins += 1;
+      }
+
+      const statsSummary = {
+        source,
+        symbolContext: body.symbol || 'ALL',
+        timeframe: body.timeframe || '',
+        totalClosed: closedTrades.length,
+        winRatePct: Number(winRate.toFixed(1)),
+        profitFactor: Number(profitFactor.toFixed(2)),
+        netPnl: Number((grossWin - grossLoss).toFixed(2)),
+        avgWinPct: Number(avgWinPct.toFixed(2)),
+        avgLossPct: Number(avgLossPct.toFixed(2)),
+        bySymbol,
+        recentTrades: closedTrades.slice(0, 25),
+        openPositionsCount: acct.positions.length,
+      };
+
+      const reviewMessages = [
+        {
+          role: 'system',
+          content: `你是一名顶级加密货币量化交易台风控总监（Quant PM）。请严格基于用户提供的真实成交统计与交易明细，输出简洁、犀利、可落地的中文《交易复盘与参数优化报告》：
+1. **核心期望评估**：胜率、盈亏比、Profit Factor 是否具备正期望，主要利润/亏损来源是什么。
+2. **最大漏损诊断**：指出最拖累净值的 2~3 个具体问题（例如止损过窄被扫、逆势做多、震荡市频繁磨损、某标的胜率极低等）。
+3. **可执行参数调整建议**：给出可直接填入 OpenTape 策略实验室的具体参数建议（如是否开启收盘确认、EMA 趋势过滤周期、量能倍数、ATR 止损/止盈倍数、1R 保本/移动止盈、单笔风险 %）。
+要求：直奔主题、用数据说话，不超过 450 字。`,
+        },
+        {
+          role: 'user',
+          content: JSON.stringify(statsSummary, null, 2),
+        },
+      ];
+
+      let aiResp = null;
+      let lastErr = null;
+      for (const slot of ['L3', 'L2', 'L1']) {
+        try {
+          aiResp = await callAIForVault(vault, slot, reviewMessages, 0.25);
+          if (aiResp?.content) break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!aiResp?.content) {
+        sendJson(502, {
+          error: `AI 复盘调用失败：${lastErr instanceof Error ? lastErr.message : '请先配置 AI 服务商与 Key'}`,
+        });
+        return true;
+      }
+
+      sendJson(200, {
+        report: aiResp.content,
+        model: aiResp.model,
+        provider: aiResp.provider,
+        stats: statsSummary,
+      });
       return true;
     }
 

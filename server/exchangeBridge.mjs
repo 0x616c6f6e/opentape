@@ -37,6 +37,33 @@ export function buildExchangeSignedRequest({
   const bodyStr = bodyObj ? JSON.stringify(bodyObj) : '';
   const cleanQuery = query ? query.replace(/^\?/, '') : '';
 
+  if (ex === 'binance') {
+    const host = testnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
+    const ts = String(Date.now());
+    const params = new URLSearchParams(cleanQuery);
+    if (bodyObj && typeof bodyObj === 'object') {
+      for (const [k, v] of Object.entries(bodyObj)) {
+        if (v !== undefined && v !== null && v !== '') {
+          params.set(k, String(v));
+        }
+      }
+    }
+    params.set('recvWindow', '5000');
+    params.set('timestamp', ts);
+    const qs = params.toString();
+    const sign = hmacHex('sha256', apiSecret, qs);
+    const url = `${host}${path}?${qs}&signature=${sign}`;
+    return {
+      url,
+      method: upperMethod,
+      body: undefined,
+      headers: {
+        'X-MBX-APIKEY': apiKey,
+        Accept: 'application/json',
+      },
+    };
+  }
+
   if (ex === 'bybit') {
     const host = testnet ? 'https://api-testnet.bybit.com' : 'https://api.bybit.com';
     const ts = String(Date.now());
@@ -145,6 +172,89 @@ export async function fetchExchangeAccountSnapshot(opts, httpRequestFn) {
     throw new Error('请先在「实盘桥接」中加密保存交易所 API Key 与 Secret');
   }
   const ex = String(exchangeId).toLowerCase();
+
+  if (ex === 'binance') {
+    const [acctJson, posJson, incJson] = await Promise.all([
+      sendSignedExchangeRequest(
+        buildExchangeSignedRequest({
+          exchangeId: 'binance',
+          apiKey,
+          apiSecret,
+          testnet,
+          method: 'GET',
+          path: '/fapi/v2/account',
+        }),
+        httpRequestFn
+      ),
+      sendSignedExchangeRequest(
+        buildExchangeSignedRequest({
+          exchangeId: 'binance',
+          apiKey,
+          apiSecret,
+          testnet,
+          method: 'GET',
+          path: '/fapi/v2/positionRisk',
+        }),
+        httpRequestFn
+      ),
+      sendSignedExchangeRequest(
+        buildExchangeSignedRequest({
+          exchangeId: 'binance',
+          apiKey,
+          apiSecret,
+          testnet,
+          method: 'GET',
+          path: '/fapi/v1/income',
+          query: 'incomeType=REALIZED_PNL&limit=30',
+        }),
+        httpRequestFn
+      ).catch(() => []),
+    ]);
+
+    const totalEquity = parseFloat(acctJson.totalMarginBalance || acctJson.totalWalletBalance) || 0;
+    const availableUsd = parseFloat(acctJson.availableBalance) || 0;
+    const unrealizedPnl = parseFloat(acctJson.totalUnrealizedProfit) || 0;
+
+    const positions = (Array.isArray(posJson) ? posJson : [])
+      .filter((p) => Math.abs(parseFloat(p.positionAmt)) > 0)
+      .map((p) => {
+        const amt = parseFloat(p.positionAmt) || 0;
+        return {
+          symbol: p.symbol,
+          side: amt < 0 ? 'short' : 'long',
+          qty: Math.abs(amt),
+          entryPrice: parseFloat(p.entryPrice) || 0,
+          markPrice: parseFloat(p.markPrice) || 0,
+          unrealizedPnl: parseFloat(p.unRealizedProfit) || 0,
+          leverage: parseFloat(p.leverage) || 1,
+        };
+      });
+
+    const recentFills = (Array.isArray(incJson) ? incJson : [])
+      .reverse()
+      .map((f) => ({
+        symbol: f.symbol || 'CRYPTO',
+        side: 'long',
+        entryPrice: 0,
+        exitPrice: 0,
+        qty: 0,
+        pnl: parseFloat(f.income) || 0,
+        pnlPct: 0,
+        timestamp: Number(f.time) || Date.now(),
+        reason: f.info || 'Binance Realized PnL',
+      }));
+
+    return {
+      exchangeId: 'binance',
+      testnet,
+      totalEquity,
+      availableUsd,
+      unrealizedPnl,
+      positions,
+      recentFills,
+      syncedAt: Math.floor(Date.now() / 1000),
+    };
+  }
 
   if (ex === 'bybit') {
     const [balJson, posJson, pnlJson] = await Promise.all([
@@ -410,6 +520,90 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
   const inst = normalizePerpSymbol(ex, symbol);
   const rawQty = usd / referencePrice;
   const qtyStr = rawQty >= 10 ? rawQty.toFixed(1) : rawQty >= 1 ? rawQty.toFixed(2) : rawQty.toFixed(4);
+
+  if (ex === 'binance') {
+    const orderSide = side === 'short' ? 'SELL' : 'BUY';
+    const closeSide = side === 'short' ? 'BUY' : 'SELL';
+    const resp = await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'binance',
+        apiKey,
+        apiSecret,
+        testnet,
+        method: 'POST',
+        path: '/fapi/v1/order',
+        bodyObj: {
+          symbol: inst,
+          side: orderSide,
+          type: 'MARKET',
+          quantity: qtyStr,
+        },
+      }),
+      httpRequestFn
+    );
+
+    const warnings = [];
+    if (stopLoss > 0) {
+      try {
+        await sendSignedExchangeRequest(
+          buildExchangeSignedRequest({
+            exchangeId: 'binance',
+            apiKey,
+            apiSecret,
+            testnet,
+            method: 'POST',
+            path: '/fapi/v1/order',
+            bodyObj: {
+              symbol: inst,
+              side: closeSide,
+              type: 'STOP_MARKET',
+              stopPrice: Number(stopLoss.toFixed(4)),
+              closePosition: 'true',
+            },
+          }),
+          httpRequestFn
+        );
+      } catch (err) {
+        warnings.push(`止损单挂单提示: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (takeProfit > 0) {
+      try {
+        await sendSignedExchangeRequest(
+          buildExchangeSignedRequest({
+            exchangeId: 'binance',
+            apiKey,
+            apiSecret,
+            testnet,
+            method: 'POST',
+            path: '/fapi/v1/order',
+            bodyObj: {
+              symbol: inst,
+              side: closeSide,
+              type: 'TAKE_PROFIT_MARKET',
+              stopPrice: Number(takeProfit.toFixed(4)),
+              closePosition: 'true',
+            },
+          }),
+          httpRequestFn
+        );
+      } catch (err) {
+        warnings.push(`止盈单挂单提示: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    return {
+      ok: true,
+      exchangeId: 'binance',
+      testnet,
+      orderId: String(resp?.orderId || ''),
+      symbol: inst,
+      side,
+      qty: qtyStr,
+      notionalUsd: usd,
+      ...(warnings.length > 0 ? { warning: warnings.join(' | ') } : {}),
+    };
+  }
 
   if (ex === 'bybit') {
     const body = {

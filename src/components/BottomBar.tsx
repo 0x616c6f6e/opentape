@@ -125,7 +125,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
             quantOpen && quantTab === 'exchange' ? 'active' : ''
           }`}
           onClick={() => onToggleQuantTab('exchange')}
-          title="打开 / 收起交易所实盘/测试网桥接（Bybit / OKX / Gate）"
+          title="打开 / 收起交易所实盘/测试网桥接（Binance / Bybit / OKX / Gate）"
         >
           <Link2 size={12} />
           <span>实盘桥接</span>

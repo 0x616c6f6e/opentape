@@ -674,7 +674,7 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                 ? `${(settings.exchangeId || 'bybit').toUpperCase()}·${
                     settings.exchangeTestnet !== false ? '测试网' : '实盘'
                   }`
-                : 'OKX/Bybit/Gate'}
+                : 'Binance/Bybit/OKX/Gate'}
             </span>
           </button>
         </div>
@@ -2690,6 +2690,7 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                 value={settings.exchangeId || 'bybit'}
                 onChange={(e) => onUpdateSettings({ exchangeId: e.target.value as ExchangeId })}
               >
+                <option value="binance">Binance 币安永续</option>
                 <option value="bybit">Bybit v5 永续</option>
                 <option value="okx">OKX v5 永续</option>
                 <option value="gate">Gate.io v4 永续</option>

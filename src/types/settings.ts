@@ -24,7 +24,7 @@ export type WebhookFormat =
   | 'bark'
   | 'generic';
 export type WebhookSentimentFilter = 'directional' | 'all';
-export type ExchangeId = 'bybit' | 'okx' | 'gate';
+export type ExchangeId = 'binance' | 'bybit' | 'okx' | 'gate';
 
 export interface PortfolioRiskConfig {
   enabled: boolean;

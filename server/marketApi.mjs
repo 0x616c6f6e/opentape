@@ -36,6 +36,10 @@ import {
   fetchExchangeAccountSnapshot,
   placeCappedExchangeOrder,
 } from './exchangeBridge.mjs';
+import {
+  inspectMemeTokenByQuery,
+  scanGoldenDogs,
+} from './memeRadar.mjs';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -3311,6 +3315,80 @@ export async function handleApiRequest(req, res) {
     if (parsed.pathname === '/api/crypto/macro' && req.method === 'GET') {
       const macro = await fetchCryptoMacroOverview(userProxy);
       sendJson(200, macro);
+      return true;
+    }
+
+    // Golden Dog (On-Chain Meme Coin) Radar (DexScreener live pools & momentum scoring)
+    if (parsed.pathname === '/api/meme/radar' && req.method === 'GET') {
+      const chain = (parsed.searchParams.get('chain') || 'all').trim().toLowerCase();
+      const forceRefresh = parsed.searchParams.get('refresh') === '1';
+      const fetchFn = (url) =>
+        safeFetchText(url, { Accept: 'application/json' }, { retries: 0, proxyCfg: userProxy, timeoutMs: 9000 });
+      const data = await scanGoldenDogs({ chain, forceRefresh }, fetchFn);
+      sendJson(200, data);
+      return true;
+    }
+
+    // Golden Dog Contract Inspect & Security Audit (DexScreener + RugCheck + GoPlus)
+    if (parsed.pathname === '/api/meme/inspect' && req.method === 'GET') {
+      const q = (parsed.searchParams.get('q') || '').trim();
+      if (!q) {
+        sendJson(400, { error: '请输入合约地址 (CA) 或币名' });
+        return true;
+      }
+      const fetchFn = (url) =>
+        safeFetchText(url, { Accept: 'application/json' }, { retries: 0, proxyCfg: userProxy, timeoutMs: 9000 });
+      const result = await inspectMemeTokenByQuery(q, fetchFn);
+      sendJson(200, result);
+      return true;
+    }
+
+    // Golden Dog AI Narrative & Trade Plan Audit (uses configured L2/L1 AI model)
+    if (parsed.pathname === '/api/meme/ai-audit' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const token = body.token;
+      const security = body.security;
+      if (!token?.symbol) {
+        sendJson(400, { error: '缺少待研判代币数据' });
+        return true;
+      }
+
+      const messages = [
+        {
+          role: 'system',
+          content: `你是一名一线链上 Meme 币（打金狗）老手与风控专家。请基于提供的实时链上盘口与合约安全体检报告，输出犀利、实战、不废话的中文《金狗冲锋研判》（不超过 320 字）：
+1. **安全红绿灯**：先判定是否有貔貅/高税/增发/薄池等致命硬伤。
+2. **盘口与资金结构**：点评池子深度、市值体量、5m/1h 买卖比与换手率，判断是真金狗吸筹还是拉高出货。
+3. **实战策略建议**：明确给出「建议观望 / 轻仓试水 / 博弈右侧」结论，以及具体的**仓位上限、翻倍出本位、止损位**（注明链上土狗风险极高，仅作分析参考）。`,
+        },
+        {
+          role: 'user',
+          content: JSON.stringify({ token, security }, null, 2),
+        },
+      ];
+
+      let aiResp = null;
+      let lastErr = null;
+      for (const slot of ['L2', 'L1', 'L3']) {
+        try {
+          aiResp = await callAIForVault(vault, slot, messages, 0.25);
+          if (aiResp?.content) break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!aiResp?.content) {
+        sendJson(502, {
+          error: `AI 金狗研判失败：${lastErr instanceof Error ? lastErr.message : '请先配置 AI Key'}`,
+        });
+        return true;
+      }
+      sendJson(200, {
+        report: aiResp.content,
+        model: aiResp.model,
+        provider: aiResp.provider,
+      });
       return true;
     }
 

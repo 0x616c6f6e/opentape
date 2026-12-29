@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, Link2, Radar, Server, Wallet } from 'lucide-react';
+import { Activity, Flame, Link2, Radar, Server, Wallet } from 'lucide-react';
 import { PriceScaleMode } from '../types/market';
 import { QuantDrawerTab } from './QuantLabDrawer';
 
@@ -109,6 +109,16 @@ export const BottomBar: React.FC<BottomBarProps> = ({
         >
           <Radar size={12} />
           <span>加密雷达</span>
+        </button>
+        <button
+          className={`tv-range-btn tv-quant-trigger ${
+            quantOpen && quantTab === 'meme' ? 'active' : ''
+          }`}
+          onClick={() => onToggleQuantTab('meme')}
+          title="打开 / 收起链上打金狗雷达（Solana/BSC/Base/ETH 实时热盘 + 貔貅安全体检 + AI 研判）"
+        >
+          <Flame size={12} style={{ color: '#f59e0b' }} />
+          <span>打金狗</span>
         </button>
         <button
           className={`tv-range-btn tv-quant-trigger ${

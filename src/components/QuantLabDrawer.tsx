@@ -6,11 +6,14 @@ import {
   ChevronUp,
   Eye,
   EyeOff,
+  ExternalLink,
+  Flame,
   Link2,
   Play,
   Radar,
   RefreshCw,
   RotateCcw,
+  Search,
   Server,
   ShieldAlert,
   Sliders,
@@ -53,14 +56,19 @@ import {
   fetchCryptoAlphaScanner,
   fetchCryptoMacroOverview,
   fetchExchangeAccount,
+  fetchMemeRadar,
+  inspectMemeToken,
+  MemeInspectResponse,
+  MemeTokenItem,
   placeExchangeOrder,
   QuantReviewResponse,
   requestAITradeReview,
+  requestMemeAIAudit,
   ServerSignalEvent,
   ServerStrategyTask,
 } from '../services/quantDaemonService';
 
-export type QuantDrawerTab = 'backtest' | 'paper' | 'daemon' | 'scanner' | 'exchange';
+export type QuantDrawerTab = 'backtest' | 'paper' | 'daemon' | 'scanner' | 'meme' | 'exchange';
 
 interface QuantLabDrawerProps {
   open: boolean;
@@ -212,6 +220,72 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   const [reviewLoading, setReviewLoading] = useState<boolean>(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [reviewResult, setReviewResult] = useState<QuantReviewResponse | null>(null);
+
+  // Golden Dog (On-Chain Meme Coin) Radar & Security Audit state
+  const [memeChain, setMemeChain] = useState<'all' | 'solana' | 'bsc' | 'base' | 'ethereum'>('all');
+  const [memeItems, setMemeItems] = useState<MemeTokenItem[]>([]);
+  const [memeLoading, setMemeLoading] = useState(false);
+  const [memeError, setMemeError] = useState<string | null>(null);
+  const [memeSearchQuery, setMemeSearchQuery] = useState('');
+  const [memeInspecting, setMemeInspecting] = useState(false);
+  const [memeInspectRes, setMemeInspectRes] = useState<MemeInspectResponse | null>(null);
+  const [memeAiLoading, setMemeAiLoading] = useState(false);
+  const [memeAiReport, setMemeAiReport] = useState<{
+    report: string;
+    model: string;
+    provider: string;
+  } | null>(null);
+  const [memeCopiedCa, setMemeCopiedCa] = useState(false);
+
+  const loadMemeRadar = async (chain = memeChain, refresh = false) => {
+    setMemeLoading(true);
+    setMemeError(null);
+    try {
+      const res = await fetchMemeRadar(chain, refresh);
+      setMemeItems(res.items || []);
+    } catch (err) {
+      setMemeError(err instanceof Error ? err.message : '金狗雷达拉取失败');
+    } finally {
+      setMemeLoading(false);
+    }
+  };
+
+  const handleInspectMeme = async (query: string) => {
+    const q = query.trim();
+    if (!q) return;
+    setMemeInspecting(true);
+    setMemeError(null);
+    setMemeAiReport(null);
+    try {
+      const res = await inspectMemeToken(q);
+      setMemeInspectRes(res);
+    } catch (err) {
+      setMemeError(err instanceof Error ? err.message : '合约查盘失败');
+    } finally {
+      setMemeInspecting(false);
+    }
+  };
+
+  const handleRunMemeAiAudit = async () => {
+    if (!memeInspectRes) return;
+    setMemeAiLoading(true);
+    setMemeError(null);
+    try {
+      const res = await requestMemeAIAudit(memeInspectRes.token, memeInspectRes.security);
+      setMemeAiReport(res);
+    } catch (err) {
+      setMemeError(err instanceof Error ? err.message : 'AI 金狗研判失败');
+    } finally {
+      setMemeAiLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (open && activeTab === 'meme' && memeItems.length === 0 && !memeLoading) {
+      void loadMemeRadar(memeChain, false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, activeTab]);
 
   const portfolioRisk = settings.portfolioRisk ?? DEFAULT_PORTFOLIO_RISK;
 
@@ -498,6 +572,19 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               {scannerItems.filter((i) => i.tag !== 'neutral').length > 0
                 ? `${scannerItems.filter((i) => i.tag !== 'neutral').length} 异动`
                 : '费率·OI'}
+            </span>
+          </button>
+
+          <button
+            className={`tv-quant-tab ${activeTab === 'meme' ? 'active' : ''}`}
+            onClick={() => onChangeTab('meme')}
+          >
+            <Flame size={13} style={{ color: '#f59e0b' }} />
+            <span>打金狗</span>
+            <span className="tv-quant-tab-meta">
+              {memeItems.filter((i) => i.goldenScore >= 75).length > 0
+                ? `${memeItems.filter((i) => i.goldenScore >= 75).length} 潜力`
+                : 'SOL/BSC/Base'}
             </span>
           </button>
 
@@ -2144,6 +2231,346 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                   </table>
                 );
               })()
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4.5: GOLDEN DOG (ON-CHAIN MEME COIN RADAR + SECURITY AUDIT + AI) */}
+      {activeTab === 'meme' && (
+        <div className="tv-quant-body">
+          <div className="tv-quant-subbar" style={{ padding: '6px 10px', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
+              {(
+                [
+                  { id: 'all', label: '全部链' },
+                  { id: 'solana', label: 'Solana' },
+                  { id: 'bsc', label: 'BSC' },
+                  { id: 'base', label: 'Base' },
+                  { id: 'ethereum', label: 'ETH' },
+                ] as Array<{ id: 'all' | 'solana' | 'bsc' | 'base' | 'ethereum'; label: string }>
+              ).map((c) => (
+                <button
+                  key={c.id}
+                  className={`tv-wl-chip ${memeChain === c.id ? 'active' : ''}`}
+                  onClick={() => {
+                    setMemeChain(c.id);
+                    void loadMemeRadar(c.id, false);
+                  }}
+                >
+                  {c.label}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center', marginLeft: 'auto' }}>
+              <input
+                className="tv-input"
+                style={{ height: 24, width: 220, fontSize: 11.5 }}
+                value={memeSearchQuery}
+                onChange={(e) => setMemeSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleInspectMeme(memeSearchQuery);
+                }}
+                placeholder="粘贴合约地址 (CA) 或币名体检..."
+              />
+              <button
+                className="tv-btn tv-btn-primary"
+                style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                disabled={memeInspecting || !memeSearchQuery.trim()}
+                onClick={() => void handleInspectMeme(memeSearchQuery)}
+              >
+                <Search size={11} />
+                <span>{memeInspecting ? '体检中...' : '查盘体检'}</span>
+              </button>
+              <button
+                className="tv-btn active"
+                style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                disabled={memeLoading}
+                onClick={() => void loadMemeRadar(memeChain, true)}
+              >
+                <RefreshCw size={11} />
+                <span>{memeLoading ? '扫描中...' : '刷新热盘'}</span>
+              </button>
+            </div>
+          </div>
+
+          {memeError && (
+            <div style={{ padding: '4px 10px', fontSize: 11.5 }} className="text-down">
+              ✕ {memeError}
+            </div>
+          )}
+
+          {/* Selected / Inspected Token Security & AI Audit Card */}
+          {memeInspectRes && (
+            <div
+              style={{
+                margin: '4px 10px',
+                padding: '8px 10px',
+                borderRadius: 6,
+                border: `1px solid ${
+                  memeInspectRes.security.safeLevel === 'danger'
+                    ? 'rgba(239,83,80,0.6)'
+                    : memeInspectRes.security.safeLevel === 'warn'
+                    ? 'rgba(245,158,11,0.5)'
+                    : 'rgba(38,166,154,0.5)'
+                }`,
+                background: 'var(--bg-panel)',
+                fontSize: 11.5,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 13, color: 'var(--text-bright)' }}>
+                    {memeInspectRes.token.symbol}
+                  </strong>
+                  <span className="tv-badge-market mini crypto">
+                    {memeInspectRes.token.chainId.toUpperCase()} · {memeInspectRes.token.dexId}
+                  </span>
+                  <span style={{ fontWeight: 700 }}>
+                    {memeInspectRes.token.tagLabel} · 评分 {memeInspectRes.token.goldenScore}
+                  </span>
+                  <span
+                    className={
+                      memeInspectRes.security.safeLevel === 'danger'
+                        ? 'text-down'
+                        : memeInspectRes.security.safeLevel === 'safe'
+                        ? 'text-up'
+                        : ''
+                    }
+                    style={{ fontWeight: 600 }}
+                  >
+                    {memeInspectRes.security.summary}
+                  </span>
+                </div>
+
+                <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                  <button
+                    className="tv-preset-chip"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(memeInspectRes.token.tokenAddress);
+                      setMemeCopiedCa(true);
+                      setTimeout(() => setMemeCopiedCa(false), 1500);
+                    }}
+                  >
+                    {memeCopiedCa ? '已复制 CA ✓' : '复制 CA'}
+                  </button>
+                  {memeInspectRes.token.gmgnUrl && (
+                    <a
+                      href={memeInspectRes.token.gmgnUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="tv-preset-chip"
+                      style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                    >
+                      <span>GMGN</span>
+                      <ExternalLink size={10} />
+                    </a>
+                  )}
+                  {memeInspectRes.token.dexUrl && (
+                    <a
+                      href={memeInspectRes.token.dexUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="tv-preset-chip"
+                      style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                    >
+                      <span>DexScreener</span>
+                      <ExternalLink size={10} />
+                    </a>
+                  )}
+                  <button
+                    className="tv-btn active"
+                    style={{ height: 22, fontSize: 11, padding: '0 8px' }}
+                    disabled={memeAiLoading}
+                    onClick={() => void handleRunMemeAiAudit()}
+                  >
+                    <Sparkles size={11} />
+                    <span>{memeAiLoading ? '研判中...' : 'AI 冲狗研判'}</span>
+                  </button>
+                  <button
+                    className="tv-btn tv-btn-icon"
+                    style={{ width: 20, height: 20 }}
+                    onClick={() => {
+                      setMemeInspectRes(null);
+                      setMemeAiReport(null);
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              </div>
+
+              <div
+                className="tabular-nums"
+                style={{
+                  display: 'flex',
+                  gap: 14,
+                  flexWrap: 'wrap',
+                  marginTop: 5,
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <span>现价: ${memeInspectRes.token.priceUsd.toPrecision(4)}</span>
+                <span>池子: ${(memeInspectRes.token.liquidityUsd / 1000).toFixed(1)}K</span>
+                <span>FDV: ${(memeInspectRes.token.fdv / 1000).toFixed(0)}K</span>
+                <span>
+                  1H 买卖: {memeInspectRes.token.buysH1}/{memeInspectRes.token.sellsH1} (
+                  {memeInspectRes.token.buySellRatio1h.toFixed(2)}x)
+                </span>
+                <span>
+                  税率: 买{memeInspectRes.security.buyTaxPct}% / 卖{memeInspectRes.security.sellTaxPct}%
+                </span>
+                {memeInspectRes.security.lpLockedPct !== null && (
+                  <span>LP锁仓: {memeInspectRes.security.lpLockedPct.toFixed(0)}%</span>
+                )}
+                {memeInspectRes.security.top10Pct !== null && (
+                  <span>Top10持仓: {memeInspectRes.security.top10Pct}%</span>
+                )}
+              </div>
+
+              {memeInspectRes.security.risks.length > 0 && (
+                <div style={{ marginTop: 4, color: '#f59e0b' }}>
+                  风险项：{memeInspectRes.security.risks.join(' · ')}
+                </div>
+              )}
+
+              {memeAiReport && (
+                <div
+                  style={{
+                    marginTop: 6,
+                    paddingTop: 6,
+                    borderTop: '1px dashed var(--border)',
+                    whiteSpace: 'pre-wrap',
+                    maxHeight: 130,
+                    overflowY: 'auto',
+                    lineHeight: 1.5,
+                  }}
+                >
+                  <div style={{ fontWeight: 700, color: 'var(--accent)', marginBottom: 2 }}>
+                    AI 研判 ({memeAiReport.provider} · {memeAiReport.model})：
+                  </div>
+                  {memeAiReport.report}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="tv-quant-scroll">
+            {memeLoading && memeItems.length === 0 ? (
+              <div className="tv-quant-empty">
+                正在扫描 Solana / BSC / Base / ETH 链上热盘与资金流...
+              </div>
+            ) : memeItems.length === 0 ? (
+              <div className="tv-quant-empty">暂无链上热盘数据，可点击右上角「刷新热盘」或直接粘贴 CA 查盘</div>
+            ) : (
+              <table className="tv-quant-table tabular-nums">
+                <thead>
+                  <tr>
+                    <th>链 / 币名</th>
+                    <th>现价 / 池龄</th>
+                    <th>5m / 1H 涨跌</th>
+                    <th>FDV / 池子</th>
+                    <th>1H 成交 / 买卖比</th>
+                    <th>金狗分</th>
+                    <th>盘口信号</th>
+                    <th style={{ textAlign: 'right' }}>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {memeItems.map((item) => {
+                    const fmtK = (usd: number) =>
+                      usd >= 1e6
+                        ? `$${(usd / 1e6).toFixed(2)}M`
+                        : `$${(usd / 1e3).toFixed(1)}K`;
+                    const ageTxt =
+                      item.ageHours === null
+                        ? '-'
+                        : item.ageHours < 1
+                        ? `${Math.max(1, Math.round(item.ageHours * 60))}m`
+                        : item.ageHours < 48
+                        ? `${item.ageHours.toFixed(1)}h`
+                        : `${(item.ageHours / 24).toFixed(0)}d`;
+                    return (
+                      <tr key={`${item.chainId}_${item.tokenAddress}`}>
+                        <td>
+                          <span className="tv-badge-market mini crypto" style={{ marginRight: 5 }}>
+                            {item.chainId === 'solana'
+                              ? 'SOL'
+                              : item.chainId === 'ethereum'
+                              ? 'ETH'
+                              : item.chainId.toUpperCase()}
+                          </span>
+                          <strong style={{ color: 'var(--text-bright)' }}>{item.symbol}</strong>
+                        </td>
+                        <td>
+                          ${item.priceUsd < 0.01 ? item.priceUsd.toExponential(2) : item.priceUsd.toPrecision(4)}
+                          <span style={{ marginLeft: 5, fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                            {ageTxt}
+                          </span>
+                        </td>
+                        <td>
+                          <span className={item.chgM5 >= 0 ? 'text-up' : 'text-down'}>
+                            {item.chgM5 >= 0 ? '+' : ''}
+                            {item.chgM5.toFixed(1)}%
+                          </span>
+                          {' / '}
+                          <span className={item.chgH1 >= 0 ? 'text-up' : 'text-down'}>
+                            {item.chgH1 >= 0 ? '+' : ''}
+                            {item.chgH1.toFixed(1)}%
+                          </span>
+                        </td>
+                        <td>
+                          {fmtK(item.fdv)} / {fmtK(item.liquidityUsd)}
+                        </td>
+                        <td>
+                          {fmtK(item.volH1)} ·{' '}
+                          <span className={item.buySellRatio1h >= 1.2 ? 'text-up' : 'text-down'}>
+                            {item.buySellRatio1h.toFixed(2)}x
+                          </span>
+                        </td>
+                        <td
+                          style={{ fontWeight: 700 }}
+                          className={
+                            item.goldenScore >= 75
+                              ? 'text-up'
+                              : item.goldenScore <= 35
+                              ? 'text-down'
+                              : ''
+                          }
+                        >
+                          {item.goldenScore}
+                        </td>
+                        <td style={{ fontSize: 11.5 }}>
+                          <span style={{ fontWeight: 600, marginRight: 5 }}>{item.tagLabel}</span>
+                          <span style={{ color: 'var(--text-secondary)' }}>{item.rationale}</span>
+                        </td>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <button
+                            className="tv-preset-chip active"
+                            style={{ marginRight: 4 }}
+                            disabled={memeInspecting}
+                            onClick={() => void handleInspectMeme(item.tokenAddress)}
+                          >
+                            体检
+                          </button>
+                          {item.gmgnUrl && (
+                            <a
+                              href={item.gmgnUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="tv-preset-chip"
+                              style={{ textDecoration: 'none' }}
+                            >
+                              GMGN
+                            </a>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             )}
           </div>
         </div>

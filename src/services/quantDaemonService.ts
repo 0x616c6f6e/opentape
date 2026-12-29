@@ -314,3 +314,103 @@ export async function placeExchangeOrder(params: {
   }
   return data;
 }
+
+export interface MemeTokenItem {
+  chainId: string;
+  dexId: string;
+  pairAddress: string;
+  tokenAddress: string;
+  symbol: string;
+  name: string;
+  priceUsd: number;
+  liquidityUsd: number;
+  fdv: number;
+  marketCap: number;
+  liqToFdvPct: number;
+  volM5: number;
+  volH1: number;
+  volH24: number;
+  volToLiq1h: number;
+  chgM5: number;
+  chgH1: number;
+  chgH24: number;
+  buysM5: number;
+  sellsM5: number;
+  buysH1: number;
+  sellsH1: number;
+  buySellRatio1h: number;
+  ageHours: number | null;
+  socialCount: number;
+  dexUrl: string;
+  gmgnUrl: string;
+  goldenScore: number;
+  tag: string;
+  tagLabel: string;
+  rationale: string;
+}
+
+export interface MemeSecurityAudit {
+  safeLevel: 'safe' | 'warn' | 'danger';
+  isHoneypot: boolean;
+  buyTaxPct: number;
+  sellTaxPct: number;
+  mintable: boolean;
+  freezable: boolean;
+  lpLockedPct: number | null;
+  top10Pct: number | null;
+  openSource: boolean | null;
+  risks: string[];
+  sources: string[];
+  summary: string;
+}
+
+export interface MemeRadarResponse {
+  scannedAt: number;
+  totalFound: number;
+  items: MemeTokenItem[];
+}
+
+export interface MemeInspectResponse {
+  token: MemeTokenItem;
+  security: MemeSecurityAudit;
+}
+
+export async function fetchMemeRadar(chain = 'all', refresh = false): Promise<MemeRadarResponse> {
+  const res = await fetch(
+    `/api/meme/radar?chain=${encodeURIComponent(chain)}${refresh ? '&refresh=1' : ''}`,
+    { credentials: 'same-origin' }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `金狗雷达拉取失败 (HTTP ${res.status})`);
+  }
+  return data as MemeRadarResponse;
+}
+
+export async function inspectMemeToken(query: string): Promise<MemeInspectResponse> {
+  const res = await fetch(`/api/meme/inspect?q=${encodeURIComponent(query)}`, {
+    credentials: 'same-origin',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `合约查盘失败 (HTTP ${res.status})`);
+  }
+  return data as MemeInspectResponse;
+}
+
+export async function requestMemeAIAudit(
+  token: MemeTokenItem,
+  security: MemeSecurityAudit
+): Promise<{ report: string; model: string; provider: string }> {
+  const res = await fetch('/api/meme/ai-audit', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token, security }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `AI 金狗研判失败 (HTTP ${res.status})`);
+  }
+  return data;
+}

@@ -1,18 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, Server, Wallet } from 'lucide-react';
+import { Activity, Link2, Radar, Server, Wallet } from 'lucide-react';
 import { PriceScaleMode } from '../types/market';
+import { QuantDrawerTab } from './QuantLabDrawer';
 
 interface BottomBarProps {
   priceScaleMode: PriceScaleMode;
   autoScale: boolean;
   quantOpen: boolean;
-  quantTab: 'backtest' | 'paper' | 'daemon';
+  quantTab: QuantDrawerTab;
   paperPositionCount: number;
   activeDaemonTaskCount: number;
   onSelectRange: (bars: number | 'all') => void;
   onPriceScaleModeChange: (mode: PriceScaleMode) => void;
   onToggleAutoScale: () => void;
-  onToggleQuantTab: (tab: 'backtest' | 'paper' | 'daemon') => void;
+  onToggleQuantTab: (tab: QuantDrawerTab) => void;
 }
 
 const RANGE_PRESETS: { label: string; bars: number | 'all'; title: string }[] = [
@@ -98,6 +99,26 @@ export const BottomBar: React.FC<BottomBarProps> = ({
           {activeDaemonTaskCount > 0 && (
             <span className="tv-dot live" style={{ width: 6, height: 6 }} />
           )}
+        </button>
+        <button
+          className={`tv-range-btn tv-quant-trigger ${
+            quantOpen && quantTab === 'scanner' ? 'active' : ''
+          }`}
+          onClick={() => onToggleQuantTab('scanner')}
+          title="打开 / 收起加密衍生品雷达（资金费率、基差、OI 异动与宏观结构）"
+        >
+          <Radar size={12} />
+          <span>加密雷达</span>
+        </button>
+        <button
+          className={`tv-range-btn tv-quant-trigger ${
+            quantOpen && quantTab === 'exchange' ? 'active' : ''
+          }`}
+          onClick={() => onToggleQuantTab('exchange')}
+          title="打开 / 收起交易所实盘/测试网桥接（Bybit / OKX / Gate）"
+        >
+          <Link2 size={12} />
+          <span>实盘桥接</span>
         </button>
       </div>
 

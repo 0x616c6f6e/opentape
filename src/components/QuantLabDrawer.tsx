@@ -9,6 +9,8 @@ import {
   ExternalLink,
   Flame,
   Link2,
+  Maximize2,
+  Minimize2,
   Play,
   Radar,
   RefreshCw,
@@ -176,6 +178,17 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   onSelectSymbol,
 }) => {
   const [expanded, setExpanded] = useState(false);
+  const [maximized, setMaximized] = useState(false);
+  const [drawerHeight, setDrawerHeight] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('opentape_quant_drawer_height_v1'));
+      if (Number.isFinite(saved) && saved >= 220 && saved <= 900) return saved;
+    } catch {
+      // ignore
+    }
+    return 320;
+  });
+  const [resizing, setResizing] = useState(false);
   const [btView, setBtView] = useState<'equity' | 'trades'>('equity');
   const [paperView, setPaperView] = useState<'positions' | 'history'>('positions');
   const [daemonView, setDaemonView] = useState<'tasks' | 'events'>('tasks');
@@ -500,6 +513,45 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
     return { w, h, linePath, areaPath, baseY, minEq, maxEq };
   }, [backtestResult]);
 
+  const handleStartResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    if (maximized) setMaximized(false);
+    const startY = e.clientY;
+    const startH = expanded ? Math.max(drawerHeight, 440) : drawerHeight;
+    setResizing(true);
+
+    const onMove = (ev: MouseEvent) => {
+      const maxH = Math.max(360, Math.floor(window.innerHeight * 0.85));
+      const nextH = Math.max(220, Math.min(maxH, Math.round(startH + (startY - ev.clientY))));
+      setDrawerHeight(nextH);
+      setExpanded(nextH >= 420);
+    };
+
+    const onUp = () => {
+      setResizing(false);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      try {
+        window.localStorage.setItem('opentape_quant_drawer_height_v1', String(drawerHeight));
+      } catch {
+        // ignore
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  useEffect(() => {
+    if (!resizing) {
+      try {
+        window.localStorage.setItem('opentape_quant_drawer_height_v1', String(drawerHeight));
+      } catch {
+        // ignore
+      }
+    }
+  }, [drawerHeight, resizing]);
+
   if (!open) return null;
 
   const m = backtestResult.metrics;
@@ -518,7 +570,30 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   };
 
   return (
-    <section className={`tv-quant-drawer ${expanded ? 'expanded' : ''}`} aria-label="量化实验室">
+    <section
+      className={`tv-quant-drawer ${expanded ? 'expanded' : ''} ${maximized ? 'maximized' : ''} ${
+        resizing ? 'resizing' : ''
+      }`}
+      style={maximized ? undefined : { height: `${drawerHeight}px` }}
+      aria-label="量化实验室"
+    >
+      {/* Top Drag-to-Resize Handle */}
+      <div
+        className="tv-quant-resizer"
+        onMouseDown={handleStartResize}
+        onDoubleClick={() => {
+          setMaximized(false);
+          setDrawerHeight((h) => {
+            const next = h >= 440 ? 300 : Math.min(540, Math.floor(window.innerHeight * 0.58));
+            setExpanded(next >= 420);
+            return next;
+          });
+        }}
+        title="按住上下拖动自由调整高度（双击快速切换高/中高度）"
+      >
+        <span className="tv-quant-resizer-pill" />
+      </div>
+
       {/* Drawer Header Bar */}
       <div className="tv-quant-header">
         <div className="tv-quant-tabs">
@@ -620,10 +695,28 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
           <button
             className="tv-btn tv-btn-icon"
             style={{ width: 24, height: 24 }}
-            onClick={() => setExpanded((e) => !e)}
+            onClick={() => {
+              setMaximized(false);
+              if (expanded) {
+                setExpanded(false);
+                setDrawerHeight(300);
+              } else {
+                setExpanded(true);
+                setDrawerHeight(Math.min(520, Math.floor(window.innerHeight * 0.55)));
+              }
+            }}
             title={expanded ? '恢复标准高度' : '展开更高视图'}
           >
             {expanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+          </button>
+
+          <button
+            className={`tv-btn tv-btn-icon ${maximized ? 'active' : ''}`}
+            style={{ width: 24, height: 24 }}
+            onClick={() => setMaximized((v) => !v)}
+            title={maximized ? '退出全屏视图' : '全屏展开量化实验室'}
+          >
+            {maximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
           </button>
 
           <button

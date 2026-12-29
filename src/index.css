@@ -2996,8 +2996,10 @@ body,
 }
 
 .tv-quant-drawer {
-  height: 278px;
-  min-height: 240px;
+  position: relative;
+  height: 320px;
+  min-height: 220px;
+  max-height: 85vh;
   border-top: 1px solid var(--border-strong);
   background: var(--bg-surface);
   display: flex;
@@ -3006,8 +3008,50 @@ body,
   flex-shrink: 0;
 }
 
-.tv-quant-drawer.expanded {
-  height: 410px;
+.tv-quant-drawer.resizing {
+  user-select: none;
+}
+
+.tv-quant-drawer.maximized {
+  position: fixed;
+  top: 46px;
+  left: 0;
+  right: 0;
+  bottom: 28px;
+  height: auto !important;
+  max-height: none;
+  z-index: 45;
+  box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.45);
+}
+
+.tv-quant-resizer {
+  height: 7px;
+  width: 100%;
+  cursor: ns-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-panel);
+  border-bottom: 1px solid transparent;
+  flex-shrink: 0;
+  transition: background 0.12s ease;
+}
+
+.tv-quant-resizer:hover,
+.tv-quant-drawer.resizing .tv-quant-resizer {
+  background: rgba(41, 98, 255, 0.16);
+}
+
+.tv-quant-resizer-pill {
+  width: 42px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.tv-quant-resizer:hover .tv-quant-resizer-pill,
+.tv-quant-drawer.resizing .tv-quant-resizer-pill {
+  background: var(--accent);
 }
 
 .tv-quant-header {

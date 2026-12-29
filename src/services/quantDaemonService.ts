@@ -11,6 +11,10 @@ export interface ServerStrategyTask {
   intervalSeconds: number;
   pushWebhook: boolean;
   autoPaper: boolean;
+  autoExchange?: boolean;
+  exchangeNotionalUsd?: number;
+  exchangeLeverage?: number;
+  exchangeMarginMode?: 'isolated' | 'cross';
   requireAiConfirm: boolean;
   strategy: StrategyConfig;
   createdAt: number;

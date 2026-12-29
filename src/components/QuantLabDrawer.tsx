@@ -115,6 +115,10 @@ interface QuantLabDrawerProps {
     intervalSeconds: number;
     pushWebhook: boolean;
     autoPaper: boolean;
+    autoExchange?: boolean;
+    exchangeNotionalUsd?: number;
+    exchangeLeverage?: number;
+    exchangeMarginMode?: 'isolated' | 'cross';
     requireAiConfirm: boolean;
   }) => void;
   onToggleServerTask: (taskId: string) => void;
@@ -197,6 +201,10 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   const [deployInterval, setDeployInterval] = useState<number>(60);
   const [deployWebhook, setDeployWebhook] = useState<boolean>(true);
   const [deployPaper, setDeployPaper] = useState<boolean>(true);
+  const [deployExchange, setDeployExchange] = useState<boolean>(false);
+  const [deployExUsd, setDeployExUsd] = useState<string>('50');
+  const [deployExLev, setDeployExLev] = useState<number>(3);
+  const [deployExMargin, setDeployExMargin] = useState<'isolated' | 'cross'>('isolated');
   const [deployAiConfirm, setDeployAiConfirm] = useState<boolean>(false);
   const [orderSide, setOrderSide] = useState<'long' | 'short'>('long');
   const [orderUsd, setOrderUsd] = useState<string>('10000');
@@ -1886,13 +1894,86 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               <span>触发信号自动执行模拟盘下单</span>
             </label>
 
+            {market === 'crypto' && (
+              <div
+                style={{
+                  padding: '5px 6px',
+                  borderRadius: 5,
+                  border: deployExchange
+                    ? '1px solid rgba(239,83,80,0.55)'
+                    : '1px dashed var(--border)',
+                  background: deployExchange ? 'rgba(239,83,80,0.06)' : 'transparent',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                }}
+              >
+                <label className="tv-qparam-check">
+                  <input
+                    type="checkbox"
+                    checked={deployExchange}
+                    onChange={(e) => setDeployExchange(e.target.checked)}
+                  />
+                  <span style={{ color: deployExchange ? '#ef5350' : undefined, fontWeight: deployExchange ? 700 : 500 }}>
+                    自动执行交易所合约下单 ({(settings.exchangeId || 'bybit').toUpperCase()}·
+                    {settings.exchangeTestnet !== false ? '测试网' : '实盘'})
+                  </span>
+                  {!secretStatus.exchangeApiKey?.configured && (
+                    <button
+                      className="tv-slot-link-btn"
+                      style={{ marginLeft: 'auto' }}
+                      onClick={() => onChangeTab('exchange')}
+                    >
+                      配密钥
+                    </button>
+                  )}
+                </label>
+
+                {deployExchange && (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4 }}>
+                    <label className="tv-qparam" title={`单笔名义上限受全局 $${settings.exchangeMaxOrderUsd ?? 100} 限制`}>
+                      <span>名义$</span>
+                      <input
+                        type="number"
+                        min={5}
+                        max={settings.exchangeMaxOrderUsd ?? 100}
+                        value={deployExUsd}
+                        onChange={(e) => setDeployExUsd(e.target.value)}
+                      />
+                    </label>
+                    <select
+                      className="tv-slot-provider-select"
+                      style={{ height: 22, fontSize: 11 }}
+                      value={deployExLev}
+                      onChange={(e) => setDeployExLev(Number(e.target.value) || 3)}
+                    >
+                      {[1, 2, 3, 5, 10, 20].map((lv) => (
+                        <option key={lv} value={lv}>
+                          {lv}x
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="tv-slot-provider-select"
+                      style={{ height: 22, fontSize: 11 }}
+                      value={deployExMargin}
+                      onChange={(e) => setDeployExMargin(e.target.value as 'isolated' | 'cross')}
+                    >
+                      <option value="isolated">逐仓</option>
+                      <option value="cross">全仓</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+            )}
+
             <label className="tv-qparam-check">
               <input
                 type="checkbox"
                 checked={deployAiConfirm}
                 onChange={(e) => setDeployAiConfirm(e.target.checked)}
               />
-              <span>启用 L1 AI 二次复核过滤假突破</span>
+              <span>启用 L2/L1 AI 二次复核过滤假突破</span>
             </label>
 
             <button
@@ -1904,6 +1985,10 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                   intervalSeconds: deployInterval,
                   pushWebhook: deployWebhook,
                   autoPaper: deployPaper,
+                  autoExchange: market === 'crypto' ? deployExchange : false,
+                  exchangeNotionalUsd: Math.max(5, parseFloat(deployExUsd) || 50),
+                  exchangeLeverage: deployExLev,
+                  exchangeMarginMode: deployExMargin,
                   requireAiConfirm: deployAiConfirm,
                 })
               }
@@ -2112,6 +2197,9 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                               {[
                                 task.pushWebhook ? 'Webhook' : '',
                                 task.autoPaper ? '模拟盘' : '',
+                                task.autoExchange
+                                  ? `⚡实盘${task.exchangeLeverage ?? 3}x/$${task.exchangeNotionalUsd ?? 50}`
+                                  : '',
                                 task.requireAiConfirm ? 'AI复核' : '',
                               ]
                                 .filter(Boolean)

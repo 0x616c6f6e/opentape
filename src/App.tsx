@@ -1897,6 +1897,10 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
       intervalSeconds: number;
       pushWebhook: boolean;
       autoPaper: boolean;
+      autoExchange?: boolean;
+      exchangeNotionalUsd?: number;
+      exchangeLeverage?: number;
+      exchangeMarginMode?: 'isolated' | 'cross';
       requireAiConfirm: boolean;
     }) => {
       const info = getSymbolInfo(symbol, market);
@@ -1911,6 +1915,10 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         intervalSeconds: opts.intervalSeconds,
         pushWebhook: opts.pushWebhook,
         autoPaper: opts.autoPaper,
+        autoExchange: Boolean(opts.autoExchange),
+        exchangeNotionalUsd: opts.exchangeNotionalUsd,
+        exchangeLeverage: opts.exchangeLeverage,
+        exchangeMarginMode: opts.exchangeMarginMode,
         requireAiConfirm: opts.requireAiConfirm,
         strategy: { ...strategyConfig },
         createdAt: Date.now(),

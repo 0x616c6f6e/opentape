@@ -2786,6 +2786,152 @@ async function exchangeHttpRequest(url, { method = 'GET', headers = {}, body, ti
   }
 }
 
+export async function executeExchangeSignalForVault(vault, task, evalRes) {
+  const apiKey = String(vault?.secrets?.exchangeApiKey || '').trim();
+  const apiSecret = String(vault?.secrets?.exchangeApiSecret || '').trim();
+  const passphrase = String(vault?.secrets?.exchangePassphrase || '').trim();
+  if (!apiKey || !apiSecret) {
+    throw new Error('未配置交易所 API Key / Secret');
+  }
+  if (task.market !== 'crypto') {
+    return { actionSummary: '实盘自动下单仅支持加密货币永续合约' };
+  }
+
+  const exchangeId = String(vault?.preferences?.exchangeId || 'binance').trim().toLowerCase();
+  const testnet = vault?.preferences?.exchangeTestnet !== false;
+  const envTag = testnet ? '测试网' : '实盘';
+  const maxOrderUsd = Math.max(5, Number(vault?.preferences?.exchangeMaxOrderUsd) || 100);
+  const reqUsd = Math.max(5, Number(task.exchangeNotionalUsd) || 50);
+  const leverage = Math.max(1, Math.min(20, Math.round(Number(task.exchangeLeverage) || 3)));
+  const marginMode = task.exchangeMarginMode === 'cross' ? 'cross' : 'isolated';
+  const userProxy = getUserProxyConfig(vault || {});
+  const httpFn = (url, opts) => exchangeHttpRequest(url, opts, userProxy);
+
+  const symClean = String(task.symbol || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const price = Number(evalRes.closePrice) || 0;
+  if (price <= 0) throw new Error('无效信号参考价');
+
+  // 1. Check live exchange positions first to prevent duplicate entries & enable clean close
+  const snap = await fetchExchangeAccountSnapshot(
+    { exchangeId, apiKey, apiSecret, passphrase, testnet },
+    httpFn
+  );
+  const openPos = (snap.positions || []).find(
+    (p) => String(p.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '') === symClean && p.qty > 0
+  );
+
+  // Compute strategy SL/TP prices (ATR dynamic or fixed %)
+  const cfg = task.strategy || {};
+  const atr = Number(evalRes.atr) || 0;
+  const computeSlTp = (side) => {
+    let stopLoss = 0;
+    let takeProfit = 0;
+    if (cfg.useAtrStops && atr > 0) {
+      const slMult = Math.max(0.2, Number(cfg.atrSlMult) || 2);
+      const tpMult = Math.max(0, Number(cfg.atrTpMult) || 4);
+      stopLoss = side === 'long' ? Math.max(0, price - atr * slMult) : price + atr * slMult;
+      if (tpMult > 0) {
+        takeProfit = side === 'long' ? price + atr * tpMult : Math.max(0, price - atr * tpMult);
+      }
+    } else {
+      const slPct = Math.max(0, Number(cfg.stopLossPct) || 0);
+      const tpPct = Math.max(0, Number(cfg.takeProfitPct) || 0);
+      if (slPct > 0) stopLoss = side === 'long' ? price * (1 - slPct / 100) : price * (1 + slPct / 100);
+      if (tpPct > 0) takeProfit = side === 'long' ? price * (1 + tpPct / 100) : price * (1 - tpPct / 100);
+    }
+    return { stopLoss, takeProfit };
+  };
+
+  if (evalRes.signal === 'buy') {
+    if (openPos && openPos.side === 'short') {
+      const cls = await closeExchangePosition(
+        { exchangeId, apiKey, apiSecret, passphrase, testnet, symbol: symClean, side: 'short', qty: openPos.qty },
+        httpFn
+      );
+      return { actionSummary: `${exchangeId.toUpperCase()}[${envTag}]平空 ${cls.symbol} (单号 ${cls.orderId})` };
+    }
+    if (openPos && openPos.side === 'long') {
+      return { actionSummary: `${exchangeId.toUpperCase()}[${envTag}]已有同向多单，跳过重复开仓` };
+    }
+    const guard = evaluatePortfolioRiskGuard(vault.preferences?.paperAccount, vault.preferences?.portfolioRisk);
+    if (!guard.allowed) {
+      return { actionSummary: `${exchangeId.toUpperCase()}[${envTag}]风控拦截开多: ${guard.reason}` };
+    }
+    const notionalUsd = Math.min(maxOrderUsd, Math.max(5, Number((reqUsd * guard.sizeMultiplier).toFixed(2))));
+    const { stopLoss, takeProfit } = computeSlTp('long');
+    const ord = await placeCappedExchangeOrder(
+      {
+        exchangeId,
+        apiKey,
+        apiSecret,
+        passphrase,
+        testnet,
+        symbol: symClean,
+        side: 'long',
+        notionalUsd,
+        maxOrderUsd,
+        referencePrice: price,
+        orderType: 'market',
+        leverage,
+        marginMode,
+        stopLoss,
+        takeProfit,
+      },
+      httpFn
+    );
+    return {
+      actionSummary: `${exchangeId.toUpperCase()}[${envTag}]开多 ${ord.symbol} ${leverage}x $${notionalUsd} (单号 ${ord.orderId}${ord.warning ? ` · ${ord.warning}` : ''})`,
+    };
+  }
+
+  if (evalRes.signal === 'sell') {
+    if (openPos && openPos.side === 'long') {
+      const cls = await closeExchangePosition(
+        { exchangeId, apiKey, apiSecret, passphrase, testnet, symbol: symClean, side: 'long', qty: openPos.qty },
+        httpFn
+      );
+      return { actionSummary: `${exchangeId.toUpperCase()}[${envTag}]平多 ${cls.symbol} (单号 ${cls.orderId})` };
+    }
+    if (openPos && openPos.side === 'short') {
+      return { actionSummary: `${exchangeId.toUpperCase()}[${envTag}]已有同向空单，跳过重复开仓` };
+    }
+    if (!cfg.allowShort || evalRes.blockShortOpen) {
+      return { actionSummary: '' };
+    }
+    const guard = evaluatePortfolioRiskGuard(vault.preferences?.paperAccount, vault.preferences?.portfolioRisk);
+    if (!guard.allowed) {
+      return { actionSummary: `${exchangeId.toUpperCase()}[${envTag}]风控拦截开空: ${guard.reason}` };
+    }
+    const notionalUsd = Math.min(maxOrderUsd, Math.max(5, Number((reqUsd * guard.sizeMultiplier).toFixed(2))));
+    const { stopLoss, takeProfit } = computeSlTp('short');
+    const ord = await placeCappedExchangeOrder(
+      {
+        exchangeId,
+        apiKey,
+        apiSecret,
+        passphrase,
+        testnet,
+        symbol: symClean,
+        side: 'short',
+        notionalUsd,
+        maxOrderUsd,
+        referencePrice: price,
+        orderType: 'market',
+        leverage,
+        marginMode,
+        stopLoss,
+        takeProfit,
+      },
+      httpFn
+    );
+    return {
+      actionSummary: `${exchangeId.toUpperCase()}[${envTag}]开空 ${ord.symbol} ${leverage}x $${notionalUsd} (单号 ${ord.orderId}${ord.warning ? ` · ${ord.warning}` : ''})`,
+    };
+  }
+
+  return { actionSummary: '' };
+}
+
 export function ensureStrategyDaemonStarted() {
   startStrategyDaemon({
     fetchCandles: fetchMarketCandlesForVault,
@@ -2795,6 +2941,7 @@ export function ensureStrategyDaemonStarted() {
     screenJev: screenNewsWithJevForVault,
     fetchCryptoDerivatives: fetchCryptoDerivativesForVault,
     scanCryptoMarket: (vault) => scanCryptoDerivativesMarket(getUserProxyConfig(vault || {})),
+    executeExchangeSignal: executeExchangeSignalForVault,
   });
 }
 

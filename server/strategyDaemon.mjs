@@ -156,6 +156,7 @@ async function evaluateSingleTaskForVault(vault, task, { forceRun = false } = {}
   task.lastError = null;
 
   let paperAction = '';
+  let exchangeAction = '';
   let webhookStatus = '';
   let aiNote = '';
   let triggeredNewSignal = false;
@@ -208,6 +209,17 @@ async function evaluateSingleTaskForVault(vault, task, { forceRun = false } = {}
         paperAction = exec.actionSummary;
       }
 
+      if (task.autoExchange && daemonDeps.executeExchangeSignal) {
+        try {
+          const exRes = await daemonDeps.executeExchangeSignal(vault, task, evalRes);
+          exchangeAction = exRes?.actionSummary || '';
+        } catch (err) {
+          exchangeAction = `✕ 实盘失败: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+
+      const combinedAction = [exchangeAction, paperAction].filter(Boolean).join(' | ');
+
       if (task.pushWebhook && vault.secrets?.webhookUrl) {
         try {
           const wh = await daemonDeps.dispatchWebhook(vault, {
@@ -215,14 +227,15 @@ async function evaluateSingleTaskForVault(vault, task, { forceRun = false } = {}
             symbol: task.symbol,
             market: task.market,
             sentiment: evalRes.signal === 'buy' ? 'bullish' : 'bearish',
-            impactScore: 8,
-            novelty: '7×24 量化策略信号',
+            impactScore: exchangeAction ? 9 : 8,
+            novelty: exchangeAction ? '7×24 实盘策略执行' : '7×24 量化策略信号',
             title: `${task.symbol} (${String(task.timeframe).toUpperCase()}) 触发${
               evalRes.signal === 'buy' ? '买入做多' : '卖出/离场'
             }信号 @ ${evalRes.closePrice}`,
             summary: `${evalRes.reason}${aiNote ? ` · AI复核: ${aiNote}` : ''}`,
             reason: [
               evalRes.indicatorsText ? `指标：${evalRes.indicatorsText}` : '',
+              exchangeAction ? `交易所：${exchangeAction}` : '',
               paperAction ? `模拟盘：${paperAction}` : '',
             ]
               .filter(Boolean)
@@ -247,7 +260,7 @@ async function evaluateSingleTaskForVault(vault, task, { forceRun = false } = {}
         signal: evalRes.signal,
         price: evalRes.closePrice,
         reason: `${evalRes.reason}${aiNote ? ` · AI: ${aiNote}` : ''}`,
-        paperAction,
+        paperAction: combinedAction,
         webhookStatus,
       });
     }

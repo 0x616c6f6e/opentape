@@ -496,8 +496,119 @@ export function closePaperPositionOnAccount(account, posId, livePrice, feeBps = 
   return { account: nextAccount, closed: { position: target, record: rec, pnl: netPnl, pnlPct } };
 }
 
+export function evaluatePortfolioRiskGuard(account, riskCfg) {
+  const acct = normalizePaperAccount(account);
+  const cfg = {
+    enabled: riskCfg?.enabled !== false,
+    maxOpenPositions: Math.max(0, Math.round(Number(riskCfg?.maxOpenPositions ?? 3))),
+    dailyLossLimitPct: Math.max(0, Number(riskCfg?.dailyLossLimitPct ?? 3)),
+    maxConsecutiveLosses: Math.max(0, Math.round(Number(riskCfg?.maxConsecutiveLosses ?? 3))),
+    cooldownAction: riskCfg?.cooldownAction === 'pause' ? 'pause' : 'half_size',
+  };
+
+  const openCount = acct.positions.length;
+
+  // Compute UTC today's realized PnL %
+  const now = new Date();
+  const utcDayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const closedHistory = acct.history.filter(
+    (h) => h.action === 'close_long' || h.action === 'close_short'
+  );
+  const todayRealized = closedHistory
+    .filter((h) => Number(h.timestamp) >= utcDayStartMs)
+    .reduce((s, h) => s + (Number(h.pnl) || 0), 0);
+  const equityBase = Math.max(1000, acct.initialCapital || 100000);
+  const dailyPnlPct = (todayRealized / equityBase) * 100;
+
+  // Compute current consecutive losing streak (most recent closed trades first)
+  let consecutiveLosses = 0;
+  for (const h of closedHistory) {
+    if ((Number(h.pnl) || 0) < 0) consecutiveLosses += 1;
+    else break;
+  }
+
+  if (!cfg.enabled) {
+    return {
+      allowed: true,
+      sizeMultiplier: 1,
+      status: 'off',
+      reason: '账户风控未开启',
+      dailyPnlPct,
+      consecutiveLosses,
+      openCount,
+    };
+  }
+
+  if (cfg.dailyLossLimitPct > 0 && dailyPnlPct <= -cfg.dailyLossLimitPct) {
+    return {
+      allowed: false,
+      sizeMultiplier: 0,
+      status: 'daily_halted',
+      reason: `触发单日回撤熔断（今日已实现 ${dailyPnlPct.toFixed(2)}% ≤ -${cfg.dailyLossLimitPct}%）`,
+      dailyPnlPct,
+      consecutiveLosses,
+      openCount,
+    };
+  }
+
+  if (cfg.maxOpenPositions > 0 && openCount >= cfg.maxOpenPositions) {
+    return {
+      allowed: false,
+      sizeMultiplier: 0,
+      status: 'max_positions',
+      reason: `已达最大同时持仓上限 (${openCount}/${cfg.maxOpenPositions})`,
+      dailyPnlPct,
+      consecutiveLosses,
+      openCount,
+    };
+  }
+
+  if (cfg.maxConsecutiveLosses > 0 && consecutiveLosses >= cfg.maxConsecutiveLosses) {
+    if (cfg.cooldownAction === 'pause') {
+      return {
+        allowed: false,
+        sizeMultiplier: 0,
+        status: 'cooldown_paused',
+        reason: `连亏 ${consecutiveLosses} 笔触发冷静期暂停开仓`,
+        dailyPnlPct,
+        consecutiveLosses,
+        openCount,
+      };
+    }
+    return {
+      allowed: true,
+      sizeMultiplier: 0.5,
+      status: 'cooldown_half',
+      reason: `连亏 ${consecutiveLosses} 笔，自动减半仓位风控`,
+      dailyPnlPct,
+      consecutiveLosses,
+      openCount,
+    };
+  }
+
+  return {
+    allowed: true,
+    sizeMultiplier: 1,
+    status: 'ok',
+    reason: '风控正常',
+    dailyPnlPct,
+    consecutiveLosses,
+    openCount,
+  };
+}
+
 export function executeServerPaperSignal(account, params) {
-  const { symbol, market, signal, price, strategyConfig, reason, atr = 0, blockShortOpen = false } = params;
+  const {
+    symbol,
+    market,
+    signal,
+    price,
+    strategyConfig,
+    reason,
+    atr = 0,
+    blockShortOpen = false,
+    portfolioRisk = null,
+  } = params;
   const acct = normalizePaperAccount(account);
   if (!Number.isFinite(price) || price <= 0 || signal === 'hold') {
     return { account: acct, actionSummary: '' };
@@ -561,8 +672,12 @@ export function executeServerPaperSignal(account, params) {
       };
     }
     if (!existing && acct.cash >= 100) {
+      const guard = evaluatePortfolioRiskGuard(acct, portfolioRisk);
+      if (!guard.allowed) {
+        return { account: acct, actionSummary: `风控拦截开多: ${guard.reason}` };
+      }
       const { stopLoss, takeProfit, initialRisk } = computeSlTp('long');
-      const budget = computeBudget(initialRisk);
+      const budget = computeBudget(initialRisk) * guard.sizeMultiplier;
       const notional = budget / (1 + feeRate);
       const fee = notional * feeRate;
       const qty = notional / price;
@@ -625,8 +740,12 @@ export function executeServerPaperSignal(account, params) {
       };
     }
     if (!existing && allowShort && !blockShortOpen && acct.cash >= 100) {
+      const guard = evaluatePortfolioRiskGuard(acct, portfolioRisk);
+      if (!guard.allowed) {
+        return { account: acct, actionSummary: `风控拦截开空: ${guard.reason}` };
+      }
       const { stopLoss, takeProfit, initialRisk } = computeSlTp('short');
-      const budget = computeBudget(initialRisk);
+      const budget = computeBudget(initialRisk) * guard.sizeMultiplier;
       const notional = budget / (1 + feeRate);
       const fee = notional * feeRate;
       const qty = notional / price;

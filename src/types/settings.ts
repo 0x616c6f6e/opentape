@@ -24,6 +24,23 @@ export type WebhookFormat =
   | 'bark'
   | 'generic';
 export type WebhookSentimentFilter = 'directional' | 'all';
+export type ExchangeId = 'bybit' | 'okx' | 'gate';
+
+export interface PortfolioRiskConfig {
+  enabled: boolean;
+  maxOpenPositions: number; // 0 = unlimited
+  dailyLossLimitPct: number; // e.g. 3 = halt new opens if UTC daily realized PnL <= -3%
+  maxConsecutiveLosses: number; // e.g. 3 = trigger cooldown after 3 consecutive losses
+  cooldownAction: 'half_size' | 'pause';
+}
+
+export const DEFAULT_PORTFOLIO_RISK: PortfolioRiskConfig = {
+  enabled: true,
+  maxOpenPositions: 3,
+  dailyLossLimitPct: 3,
+  maxConsecutiveLosses: 3,
+  cooldownAction: 'half_size',
+};
 
 export type AIProviderSecretField =
   | 'aiKeyOpenai'
@@ -337,6 +354,16 @@ export interface AppSettings {
   paperAccount: PaperAccountState;
   // Persistent Chart Right-Click Price Alerts (monitored 7x24 on server!)
   priceAlerts: PriceAlert[];
+  // Account-level Portfolio Risk Guardrails
+  portfolioRisk: PortfolioRiskConfig;
+  // 7x24 Crypto Derivatives Scanner Auto-Push
+  cryptoScannerAutoPush: boolean;
+  cryptoScannerMinScore: number; // 60-98, default 85
+  cryptoScannerIntervalMin: number; // default 15
+  // Live/Testnet Exchange Bridge preferences (API keys stored encrypted in server vault)
+  exchangeId: ExchangeId;
+  exchangeTestnet: boolean;
+  exchangeMaxOrderUsd: number;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -381,6 +408,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   watchlistRemovedKeys: [],
   paperAccount: DEFAULT_PAPER_ACCOUNT,
   priceAlerts: [],
+  portfolioRisk: DEFAULT_PORTFOLIO_RISK,
+  cryptoScannerAutoPush: false,
+  cryptoScannerMinScore: 85,
+  cryptoScannerIntervalMin: 15,
+  exchangeId: 'bybit',
+  exchangeTestnet: true,
+  exchangeMaxOrderUsd: 100,
 };
 
 export interface ResolvedAIModuleEndpoint {

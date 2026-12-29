@@ -202,6 +202,7 @@ async function evaluateSingleTaskForVault(vault, task, { forceRun = false } = {}
           reason: evalRes.reason,
           atr: evalRes.atr || 0,
           blockShortOpen: Boolean(evalRes.blockShortOpen),
+          portfolioRisk: vault.preferences?.portfolioRisk,
         });
         vault.preferences.paperAccount = exec.account;
         paperAction = exec.actionSummary;
@@ -749,6 +750,102 @@ async function checkPriceAlertsForVault(vault) {
   return changed;
 }
 
+/**
+ * 7x24 Crypto Derivatives Alpha Scanner Auto-Push.
+ * Periodically scans liquid USDT perpetuals for high-score squeeze/breakout opportunities
+ * and pushes to the user's Webhook with a 4-hour per-symbol cooldown.
+ */
+async function checkCryptoAlphaScannerForVault(vault) {
+  const prefs = vault.preferences || {};
+  if (!daemonDeps?.scanCryptoMarket) return false;
+  if (!prefs.cryptoScannerAutoPush || !prefs.webhookEnabled || !vault.secrets?.webhookUrl) {
+    return false;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const state = vault.serverNewsState || {};
+  const intervalSec = Math.max(300, (Number(prefs.cryptoScannerIntervalMin) || 15) * 60);
+  if (state.lastScannerAt && nowSec - state.lastScannerAt < intervalSec) {
+    return false;
+  }
+
+  const scan = await daemonDeps.scanCryptoMarket(vault);
+  const items = Array.isArray(scan?.items) ? scan.items : [];
+  const minScore = Math.max(60, Math.min(98, Number(prefs.cryptoScannerMinScore) || 85));
+  const pushedMap =
+    state.scannerPushedAt && typeof state.scannerPushedAt === 'object'
+      ? { ...state.scannerPushedAt }
+      : {};
+
+  // Clean expired cooldown entries (> 4 hours)
+  const cooldownSec = 4 * 3600;
+  for (const [k, ts] of Object.entries(pushedMap)) {
+    if (nowSec - Number(ts) > cooldownSec) delete pushedMap[k];
+  }
+
+  const candidates = items
+    .filter(
+      (it) =>
+        it.tag !== 'neutral' &&
+        it.alphaScore >= minScore &&
+        !pushedMap[`${it.symbol}:${it.tag}`]
+    )
+    .slice(0, 2);
+
+  for (const item of candidates) {
+    pushedMap[`${item.symbol}:${item.tag}`] = nowSec;
+    const sentiment =
+      item.tag === 'crowded_long' ? 'bearish' : 'bullish';
+    let webhookStatus = '';
+    try {
+      const wh = await daemonDeps.dispatchWebhook(vault, {
+        type: 'ai_news',
+        symbol: item.symbol,
+        market: 'crypto',
+        sentiment,
+        impactScore: Math.min(10, Math.max(7, Math.round(item.alphaScore / 10))),
+        novelty: `${item.tagLabel} · Alpha ${item.alphaScore}`,
+        title: `${item.symbol} ${item.tagLabel} @ ${item.markPrice} (24h ${
+          item.change24hPct >= 0 ? '+' : ''
+        }${item.change24hPct.toFixed(2)}%)`,
+        summary: item.rationale,
+        reason: `费率 ${item.fundingPct.toFixed(4)}%/8h · 基差 ${item.basisPct.toFixed(
+          2
+        )}% · OI $${(item.openInterestUsd / 1e6).toFixed(1)}M · 24h额 $${(
+          item.volume24hUsd / 1e6
+        ).toFixed(1)}M`,
+        source: `OpenTape 7×24 加密雷达 (${scan.provider})`,
+        tier: 'Quant',
+        model: 'Crypto-Alpha-Scanner',
+      });
+      webhookStatus = `✓ ${wh.format} (${wh.ms}ms)`;
+    } catch (err) {
+      webhookStatus = `✕ ${err instanceof Error ? err.message : '推送失败'}`;
+    }
+
+    appendServerEvent(vault, {
+      id: `se_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: Date.now(),
+      taskId: 'crypto_scanner',
+      symbol: item.symbol,
+      market: 'crypto',
+      timeframe: 'PERP',
+      signal: sentiment === 'bearish' ? 'sell' : 'buy',
+      price: item.markPrice,
+      reason: `[${item.tagLabel} ${item.alphaScore}分] ${item.rationale}`,
+      paperAction: '',
+      webhookStatus,
+    });
+  }
+
+  vault.serverNewsState = {
+    ...state,
+    lastScannerAt: nowSec,
+    scannerPushedAt: pushedMap,
+  };
+  return true;
+}
+
 async function runDaemonTick() {
   if (!daemonDeps || tickInProgress) return;
   tickInProgress = true;
@@ -792,6 +889,13 @@ async function runDaemonTick() {
         if (newsChanged) dirty = true;
       } catch {
         // ignore news radar errors
+      }
+
+      try {
+        const scannerChanged = await checkCryptoAlphaScannerForVault(vault);
+        if (scannerChanged) dirty = true;
+      } catch {
+        // ignore crypto scanner errors
       }
 
       if (dirty) {

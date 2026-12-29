@@ -2442,8 +2442,11 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
             symbol={symbol}
             market={market}
             timeframe={timeframe}
+            candles={candles}
             currentPrice={activeLivePrice}
             tickers={tickers}
+            settings={settings}
+            secretStatus={secretStatus}
             strategyConfig={strategyConfig}
             backtestResult={backtestResult}
             showMarkersOnChart={showMarkersOnChart}
@@ -2456,6 +2459,9 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
             webhookConfigured={webhookConfigured}
             onChangeTab={setQuantTab}
             onClose={() => setQuantOpen(false)}
+            onUpdateSettings={handleUpdateSettings}
+            onSaveSecret={handleSaveSecret}
+            onDeleteSecret={handleDeleteSecret}
             onUpdateStrategy={(patch) => setStrategyConfig((prev) => ({ ...prev, ...patch }))}
             onToggleMarkersOnChart={() => setShowMarkersOnChart((v) => !v)}
             onToggleAutoPaper={() => setAutoPaperEnabled((v) => !v)}

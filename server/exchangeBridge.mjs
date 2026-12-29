@@ -1,0 +1,516 @@
+import crypto from 'node:crypto';
+
+/**
+ * Zero-dependency signed REST client for Bybit v5, OKX v5, and Gate.io v4.
+ * Supports both Testnet/Demo and Live endpoints with strict per-order notional caps.
+ */
+
+function toIsoTimestamp() {
+  return new Date().toISOString();
+}
+
+function hmacHex(alg, secret, payload) {
+  return crypto.createHmac(alg, secret).update(payload).digest('hex');
+}
+
+function hmacBase64(alg, secret, payload) {
+  return crypto.createHmac(alg, secret).update(payload).digest('base64');
+}
+
+function sha512Hex(payload) {
+  return crypto.createHash('sha512').update(payload).digest('hex');
+}
+
+export function buildExchangeSignedRequest({
+  exchangeId,
+  apiKey,
+  apiSecret,
+  passphrase = '',
+  testnet = true,
+  method = 'GET',
+  path,
+  query = '',
+  bodyObj = null,
+}) {
+  const ex = String(exchangeId || 'bybit').toLowerCase();
+  const upperMethod = method.toUpperCase();
+  const bodyStr = bodyObj ? JSON.stringify(bodyObj) : '';
+  const cleanQuery = query ? query.replace(/^\?/, '') : '';
+
+  if (ex === 'bybit') {
+    const host = testnet ? 'https://api-testnet.bybit.com' : 'https://api.bybit.com';
+    const ts = String(Date.now());
+    const recvWindow = '5000';
+    const preSign =
+      upperMethod === 'GET'
+        ? `${ts}${apiKey}${recvWindow}${cleanQuery}`
+        : `${ts}${apiKey}${recvWindow}${bodyStr}`;
+    const sign = hmacHex('sha256', apiSecret, preSign);
+    const url = `${host}${path}${cleanQuery ? `?${cleanQuery}` : ''}`;
+    return {
+      url,
+      method: upperMethod,
+      body: bodyStr || undefined,
+      headers: {
+        'X-BAPI-API-KEY': apiKey,
+        'X-BAPI-TIMESTAMP': ts,
+        'X-BAPI-RECV-WINDOW': recvWindow,
+        'X-BAPI-SIGN': sign,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+    };
+  }
+
+  if (ex === 'okx') {
+    const host = 'https://www.okx.com';
+    const ts = toIsoTimestamp();
+    const requestPath = `${path}${cleanQuery ? `?${cleanQuery}` : ''}`;
+    const preSign = `${ts}${upperMethod}${requestPath}${bodyStr}`;
+    const sign = hmacBase64('sha256', apiSecret, preSign);
+    const headers = {
+      'OK-ACCESS-KEY': apiKey,
+      'OK-ACCESS-SIGN': sign,
+      'OK-ACCESS-TIMESTAMP': ts,
+      'OK-ACCESS-PASSPHRASE': passphrase,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (testnet) {
+      headers['x-simulated-trading'] = '1';
+    }
+    return {
+      url: `${host}${requestPath}`,
+      method: upperMethod,
+      body: bodyStr || undefined,
+      headers,
+    };
+  }
+
+  if (ex === 'gate') {
+    const host = testnet ? 'https://fx-api-testnet.gateio.ws' : 'https://api.gateio.ws';
+    const ts = String(Math.floor(Date.now() / 1000));
+    const hashedPayload = sha512Hex(bodyStr);
+    const preSign = `${upperMethod}\n${path}\n${cleanQuery}\n${hashedPayload}\n${ts}`;
+    const sign = hmacHex('sha512', apiSecret, preSign);
+    const url = `${host}${path}${cleanQuery ? `?${cleanQuery}` : ''}`;
+    return {
+      url,
+      method: upperMethod,
+      body: bodyStr || undefined,
+      headers: {
+        KEY: apiKey,
+        Timestamp: ts,
+        SIGN: sign,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+    };
+  }
+
+  throw new Error(`不支持的交易所: ${exchangeId}`);
+}
+
+async function sendSignedExchangeRequest(reqSpec, httpRequestFn) {
+  const res = await httpRequestFn(reqSpec.url, {
+    method: reqSpec.method,
+    headers: reqSpec.headers,
+    body: reqSpec.body,
+    timeoutMs: 12000,
+  });
+  let json = {};
+  try {
+    json = JSON.parse(res.text || '{}');
+  } catch {
+    // non-json
+  }
+  if (res.status < 200 || res.status >= 300) {
+    const msg = json?.retMsg || json?.msg || json?.message || json?.label || res.text.slice(0, 200);
+    throw new Error(`交易所返回 HTTP ${res.status}: ${msg}`);
+  }
+  return json;
+}
+
+function normalizePerpSymbol(exchangeId, rawSymbol) {
+  const clean = String(rawSymbol || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const base = clean.endsWith('USDT') ? clean.slice(0, -4) : clean;
+  if (exchangeId === 'okx') return `${base}-USDT-SWAP`;
+  if (exchangeId === 'gate') return `${base}_USDT`;
+  return `${base}USDT`;
+}
+
+export async function fetchExchangeAccountSnapshot(opts, httpRequestFn) {
+  const { exchangeId = 'bybit', apiKey, apiSecret, passphrase = '', testnet = true } = opts;
+  if (!apiKey || !apiSecret) {
+    throw new Error('请先在「实盘桥接」中加密保存交易所 API Key 与 Secret');
+  }
+  const ex = String(exchangeId).toLowerCase();
+
+  if (ex === 'bybit') {
+    const [balJson, posJson, pnlJson] = await Promise.all([
+      sendSignedExchangeRequest(
+        buildExchangeSignedRequest({
+          exchangeId: 'bybit',
+          apiKey,
+          apiSecret,
+          testnet,
+          method: 'GET',
+          path: '/v5/account/wallet-balance',
+          query: 'accountType=UNIFIED',
+        }),
+        httpRequestFn
+      ),
+      sendSignedExchangeRequest(
+        buildExchangeSignedRequest({
+          exchangeId: 'bybit',
+          apiKey,
+          apiSecret,
+          testnet,
+          method: 'GET',
+          path: '/v5/position/list',
+          query: 'category=linear&settleCoin=USDT',
+        }),
+        httpRequestFn
+      ),
+      sendSignedExchangeRequest(
+        buildExchangeSignedRequest({
+          exchangeId: 'bybit',
+          apiKey,
+          apiSecret,
+          testnet,
+          method: 'GET',
+          path: '/v5/position/closed-pnl',
+          query: 'category=linear&limit=30',
+        }),
+        httpRequestFn
+      ),
+    ]);
+
+    if (balJson.retCode !== 0) throw new Error(balJson.retMsg || 'Bybit 余额查询失败');
+    const acct = balJson?.result?.list?.[0] || {};
+    const totalEquity = parseFloat(acct.totalEquity || acct.totalWalletBalance) || 0;
+    const availableUsd = parseFloat(acct.totalAvailableBalance) || 0;
+    const unrealizedPnl = parseFloat(acct.totalPerpUPL) || 0;
+
+    const positions = (posJson?.result?.list || [])
+      .filter((p) => parseFloat(p.size) > 0)
+      .map((p) => ({
+        symbol: p.symbol,
+        side: String(p.side).toLowerCase() === 'sell' ? 'short' : 'long',
+        qty: parseFloat(p.size) || 0,
+        entryPrice: parseFloat(p.avgPrice) || 0,
+        markPrice: parseFloat(p.markPrice) || 0,
+        unrealizedPnl: parseFloat(p.unrealisedPnl) || 0,
+        leverage: parseFloat(p.leverage) || 1,
+        stopLoss: parseFloat(p.stopLoss) || undefined,
+        takeProfit: parseFloat(p.takeProfit) || undefined,
+      }));
+
+    const recentFills = (pnlJson?.result?.list || []).map((f) => ({
+      symbol: f.symbol,
+      side: String(f.side).toLowerCase() === 'buy' ? 'short' : 'long',
+      entryPrice: parseFloat(f.avgEntryPrice) || 0,
+      exitPrice: parseFloat(f.avgExitPrice) || 0,
+      qty: parseFloat(f.closedSize) || 0,
+      pnl: parseFloat(f.closedPnl) || 0,
+      pnlPct:
+        parseFloat(f.avgEntryPrice) > 0 && parseFloat(f.closedSize) > 0
+          ? (parseFloat(f.closedPnl) / (parseFloat(f.avgEntryPrice) * parseFloat(f.closedSize))) * 100
+          : 0,
+      timestamp: Number(f.updatedTime) || Date.now(),
+      reason: f.orderType || 'Bybit',
+    }));
+
+    return {
+      exchangeId: 'bybit',
+      testnet,
+      totalEquity,
+      availableUsd,
+      unrealizedPnl,
+      positions,
+      recentFills,
+      syncedAt: Math.floor(Date.now() / 1000),
+    };
+  }
+
+  if (ex === 'okx') {
+    if (!passphrase) throw new Error('OKX API 需要同时填写 Passphrase');
+    const [balJson, posJson, histJson] = await Promise.all([
+      sendSignedExchangeRequest(
+        buildExchangeSignedRequest({
+          exchangeId: 'okx',
+          apiKey,
+          apiSecret,
+          passphrase,
+          testnet,
+          method: 'GET',
+          path: '/api/v5/account/balance',
+          query: 'ccy=USDT',
+        }),
+        httpRequestFn
+      ),
+      sendSignedExchangeRequest(
+        buildExchangeSignedRequest({
+          exchangeId: 'okx',
+          apiKey,
+          apiSecret,
+          passphrase,
+          testnet,
+          method: 'GET',
+          path: '/api/v5/account/positions',
+          query: 'instType=SWAP',
+        }),
+        httpRequestFn
+      ),
+      sendSignedExchangeRequest(
+        buildExchangeSignedRequest({
+          exchangeId: 'okx',
+          apiKey,
+          apiSecret,
+          passphrase,
+          testnet,
+          method: 'GET',
+          path: '/api/v5/account/positions-history',
+          query: 'instType=SWAP&limit=30',
+        }),
+        httpRequestFn
+      ),
+    ]);
+
+    if (balJson.code !== '0') throw new Error(balJson.msg || 'OKX 余额查询失败');
+    const balNode = balJson?.data?.[0] || {};
+    const usdtDetail = balNode?.details?.[0] || {};
+    const totalEquity = parseFloat(balNode.totalEq || usdtDetail.eq) || 0;
+    const availableUsd = parseFloat(usdtDetail.availBal || usdtDetail.availEq) || 0;
+    const unrealizedPnl = parseFloat(usdtDetail.upl) || 0;
+
+    const positions = (posJson?.data || [])
+      .filter((p) => Math.abs(parseFloat(p.pos)) > 0)
+      .map((p) => {
+        const posNum = parseFloat(p.pos) || 0;
+        const sym = String(p.instId || '').replace(/-USDT-SWAP$/i, 'USDT');
+        return {
+          symbol: sym,
+          side: p.posSide === 'short' || posNum < 0 ? 'short' : 'long',
+          qty: Math.abs(posNum),
+          entryPrice: parseFloat(p.avgPx) || 0,
+          markPrice: parseFloat(p.markPx) || 0,
+          unrealizedPnl: parseFloat(p.upl) || 0,
+          leverage: parseFloat(p.lever) || 1,
+        };
+      });
+
+    const recentFills = (histJson?.data || []).map((f) => ({
+      symbol: String(f.instId || '').replace(/-USDT-SWAP$/i, 'USDT'),
+      side: f.direction === 'short' ? 'short' : 'long',
+      entryPrice: parseFloat(f.openAvgPx) || 0,
+      exitPrice: parseFloat(f.closeAvgPx) || 0,
+      qty: Math.abs(parseFloat(f.closeTotalPos) || 0),
+      pnl: parseFloat(f.realizedPnl || f.pnl) || 0,
+      pnlPct: (parseFloat(f.pnlRatio) || 0) * 100,
+      timestamp: Number(f.uTime) || Date.now(),
+      reason: 'OKX',
+    }));
+
+    return {
+      exchangeId: 'okx',
+      testnet,
+      totalEquity,
+      availableUsd,
+      unrealizedPnl,
+      positions,
+      recentFills,
+      syncedAt: Math.floor(Date.now() / 1000),
+    };
+  }
+
+  // Gate.io USDT Futures
+  const [acctJson, posJson] = await Promise.all([
+    sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'gate',
+        apiKey,
+        apiSecret,
+        testnet,
+        method: 'GET',
+        path: '/api/v4/futures/usdt/accounts',
+      }),
+      httpRequestFn
+    ),
+    sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'gate',
+        apiKey,
+        apiSecret,
+        testnet,
+        method: 'GET',
+        path: '/api/v4/futures/usdt/positions',
+      }),
+      httpRequestFn
+    ),
+  ]);
+
+  const totalEquity = parseFloat(acctJson.total) || 0;
+  const availableUsd = parseFloat(acctJson.available) || 0;
+  const unrealizedPnl = parseFloat(acctJson.unrealised_pnl) || 0;
+  const positions = (Array.isArray(posJson) ? posJson : [])
+    .filter((p) => Number(p.size) !== 0)
+    .map((p) => ({
+      symbol: String(p.contract || '').replace('_USDT', 'USDT'),
+      side: Number(p.size) < 0 ? 'short' : 'long',
+      qty: Math.abs(Number(p.size)),
+      entryPrice: parseFloat(p.entry_price) || 0,
+      markPrice: parseFloat(p.mark_price) || 0,
+      unrealizedPnl: parseFloat(p.unrealised_pnl) || 0,
+      leverage: parseFloat(p.leverage) || 1,
+    }));
+
+  return {
+    exchangeId: 'gate',
+    testnet,
+    totalEquity,
+    availableUsd,
+    unrealizedPnl,
+    positions,
+    recentFills: [],
+    syncedAt: Math.floor(Date.now() / 1000),
+  };
+}
+
+export async function placeCappedExchangeOrder(opts, httpRequestFn) {
+  const {
+    exchangeId = 'bybit',
+    apiKey,
+    apiSecret,
+    passphrase = '',
+    testnet = true,
+    symbol,
+    side,
+    notionalUsd,
+    maxOrderUsd = 100,
+    referencePrice,
+    stopLoss,
+    takeProfit,
+  } = opts;
+
+  if (!apiKey || !apiSecret) {
+    throw new Error('请先加密保存交易所 API Key 与 Secret');
+  }
+  const usd = Number(notionalUsd) || 0;
+  const cap = Math.max(5, Number(maxOrderUsd) || 100);
+  if (usd <= 0) throw new Error('下单金额必须大于 0');
+  if (usd > cap) {
+    throw new Error(`下单金额 $${usd} 超过单笔风控上限 $${cap}，已被服务端强制拦截`);
+  }
+  if (!Number.isFinite(referencePrice) || referencePrice <= 0) {
+    throw new Error('缺少有效参考价格，无法换算下单数量');
+  }
+
+  const ex = String(exchangeId).toLowerCase();
+  const inst = normalizePerpSymbol(ex, symbol);
+  const rawQty = usd / referencePrice;
+  const qtyStr = rawQty >= 10 ? rawQty.toFixed(1) : rawQty >= 1 ? rawQty.toFixed(2) : rawQty.toFixed(4);
+
+  if (ex === 'bybit') {
+    const body = {
+      category: 'linear',
+      symbol: inst,
+      side: side === 'short' ? 'Sell' : 'Buy',
+      orderType: 'Market',
+      qty: qtyStr,
+      ...(stopLoss > 0 ? { stopLoss: String(Number(stopLoss.toFixed(4))) } : {}),
+      ...(takeProfit > 0 ? { takeProfit: String(Number(takeProfit.toFixed(4))) } : {}),
+    };
+    const resp = await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'bybit',
+        apiKey,
+        apiSecret,
+        testnet,
+        method: 'POST',
+        path: '/v5/order/create',
+        bodyObj: body,
+      }),
+      httpRequestFn
+    );
+    if (resp.retCode !== 0) throw new Error(resp.retMsg || 'Bybit 下单失败');
+    return {
+      ok: true,
+      exchangeId: 'bybit',
+      testnet,
+      orderId: resp?.result?.orderId || '',
+      symbol: inst,
+      side,
+      qty: qtyStr,
+      notionalUsd: usd,
+    };
+  }
+
+  if (ex === 'okx') {
+    if (!passphrase) throw new Error('OKX 下单需要 Passphrase');
+    const body = {
+      instId: inst,
+      tdMode: 'isolated',
+      side: side === 'short' ? 'sell' : 'buy',
+      ordType: 'market',
+      sz: String(Math.max(1, Math.round(rawQty))),
+    };
+    const resp = await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'okx',
+        apiKey,
+        apiSecret,
+        passphrase,
+        testnet,
+        method: 'POST',
+        path: '/api/v5/trade/order',
+        bodyObj: body,
+      }),
+      httpRequestFn
+    );
+    if (resp.code !== '0') {
+      throw new Error(resp?.data?.[0]?.sMsg || resp.msg || 'OKX 下单失败');
+    }
+    return {
+      ok: true,
+      exchangeId: 'okx',
+      testnet,
+      orderId: resp?.data?.[0]?.ordId || '',
+      symbol: inst,
+      side,
+      qty: body.sz,
+      notionalUsd: usd,
+    };
+  }
+
+  // Gate.io USDT Futures
+  const contracts = Math.max(1, Math.round(rawQty));
+  const body = {
+    contract: inst,
+    size: side === 'short' ? -contracts : contracts,
+    price: '0',
+    tif: 'ioc',
+  };
+  const resp = await sendSignedExchangeRequest(
+    buildExchangeSignedRequest({
+      exchangeId: 'gate',
+      apiKey,
+      apiSecret,
+      testnet,
+      method: 'POST',
+      path: '/api/v4/futures/usdt/orders',
+      bodyObj: body,
+    }),
+    httpRequestFn
+  );
+  return {
+    ok: true,
+    exchangeId: 'gate',
+    testnet,
+    orderId: String(resp?.id || ''),
+    symbol: inst,
+    side,
+    qty: String(contracts),
+    notionalUsd: usd,
+  };
+}

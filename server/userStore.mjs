@@ -91,6 +91,9 @@ const SECRET_FIELDS = [
   'jevApiKey',
   'proxyUrl',
   'webhookUrl',
+  'exchangeApiKey',
+  'exchangeApiSecret',
+  'exchangePassphrase',
 ];
 
 export const AI_PROVIDER_SECRET_FIELD = {
@@ -145,6 +148,9 @@ function defaultVaultRecord(user) {
       jevApiKey: '',
       proxyUrl: '',
       webhookUrl: '',
+      exchangeApiKey: '',
+      exchangeApiSecret: '',
+      exchangePassphrase: '',
     },
     preferences: {
       theme: 'dark',
@@ -184,6 +190,19 @@ function defaultVaultRecord(user) {
       webhookPushOnAINews: true,
       webhookPushOnJevSignal: true,
       webhookPushOnPriceAlert: true,
+      portfolioRisk: {
+        enabled: true,
+        maxOpenPositions: 3,
+        dailyLossLimitPct: 3,
+        maxConsecutiveLosses: 3,
+        cooldownAction: 'half_size',
+      },
+      cryptoScannerAutoPush: false,
+      cryptoScannerMinScore: 85,
+      cryptoScannerIntervalMin: 15,
+      exchangeId: 'bybit',
+      exchangeTestnet: true,
+      exchangeMaxOrderUsd: 100,
     },
     newsConfig: null,
     serverTasks: [],
@@ -488,6 +507,9 @@ export function toPublicVault(vault) {
         configured: Boolean(s.webhookUrl),
         masked: maskWebhookUrl(s.webhookUrl),
       },
+      exchangeApiKey: mk(s.exchangeApiKey),
+      exchangeApiSecret: mk(s.exchangeApiSecret),
+      exchangePassphrase: mk(s.exchangePassphrase),
     },
   };
 }

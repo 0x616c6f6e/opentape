@@ -6,11 +6,14 @@ import {
   ChevronUp,
   Eye,
   EyeOff,
+  Link2,
   Play,
   Radar,
   RefreshCw,
   RotateCcw,
   Server,
+  ShieldAlert,
+  Sliders,
   Sparkles,
   Trash2,
   TrendingUp,
@@ -18,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  Candle,
   formatPrice,
   getSymbolInfo,
   MarketType,
@@ -25,25 +29,38 @@ import {
   Timeframe,
 } from '../types/market';
 import {
+  AppSettings,
+  DEFAULT_PORTFOLIO_RISK,
+  ExchangeId,
+} from '../types/settings';
+import { SecretFieldName, UserVaultSecretStatus } from '../services/authService';
+import {
   BacktestResult,
+  optimizeStrategyParameters,
   PaperAccountState,
   PaperPosition,
   STRATEGY_LIST,
   StrategyConfig,
   StrategyId,
+  StrategyOptimizationCandidate,
 } from '../services/quantEngine';
 import {
   CryptoAlphaTag,
+  CryptoMacroOverview,
   CryptoScannerItem,
   DaemonRuntimeStats,
+  ExchangeAccountSnapshot,
   fetchCryptoAlphaScanner,
+  fetchCryptoMacroOverview,
+  fetchExchangeAccount,
+  placeExchangeOrder,
   QuantReviewResponse,
   requestAITradeReview,
   ServerSignalEvent,
   ServerStrategyTask,
 } from '../services/quantDaemonService';
 
-export type QuantDrawerTab = 'backtest' | 'paper' | 'daemon' | 'scanner';
+export type QuantDrawerTab = 'backtest' | 'paper' | 'daemon' | 'scanner' | 'exchange';
 
 interface QuantLabDrawerProps {
   open: boolean;
@@ -51,8 +68,11 @@ interface QuantLabDrawerProps {
   symbol: string;
   market: MarketType;
   timeframe: Timeframe;
+  candles: Candle[];
   currentPrice: number;
   tickers: Record<string, TickerData>;
+  settings: AppSettings;
+  secretStatus: UserVaultSecretStatus;
   strategyConfig: StrategyConfig;
   backtestResult: BacktestResult;
   showMarkersOnChart: boolean;
@@ -65,6 +85,9 @@ interface QuantLabDrawerProps {
   webhookConfigured: boolean;
   onChangeTab: (tab: QuantDrawerTab) => void;
   onClose: () => void;
+  onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onSaveSecret: (field: SecretFieldName, value: string) => Promise<void>;
+  onDeleteSecret: (field: SecretFieldName) => Promise<void>;
   onUpdateStrategy: (patch: Partial<StrategyConfig>) => void;
   onToggleMarkersOnChart: () => void;
   onToggleAutoPaper: () => void;
@@ -110,8 +133,11 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   symbol,
   market,
   timeframe,
+  candles,
   currentPrice,
   tickers,
+  settings,
+  secretStatus,
   strategyConfig,
   backtestResult,
   showMarkersOnChart,
@@ -124,6 +150,9 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   webhookConfigured,
   onChangeTab,
   onClose,
+  onUpdateSettings,
+  onSaveSecret,
+  onDeleteSecret,
   onUpdateStrategy,
   onToggleMarkersOnChart,
   onToggleAutoPaper,
@@ -151,27 +180,59 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   const [orderSlPct, setOrderSlPct] = useState<string>('3');
   const [orderTpPct, setOrderTpPct] = useState<string>('6');
 
-  // Crypto Derivatives Alpha Scanner state
+  // Crypto Derivatives Alpha Scanner + Macro Sentiment state
   const [scannerItems, setScannerItems] = useState<CryptoScannerItem[]>([]);
   const [scannerProvider, setScannerProvider] = useState<string>('');
   const [scannerTotal, setScannerTotal] = useState<number>(0);
   const [scannerLoading, setScannerLoading] = useState<boolean>(false);
   const [scannerError, setScannerError] = useState<string | null>(null);
   const [scannerFilter, setScannerFilter] = useState<'all' | CryptoAlphaTag>('all');
+  const [macroOverview, setMacroOverview] = useState<CryptoMacroOverview | null>(null);
+
+  // Walk-Forward Parameter Optimizer state
+  const [optResults, setOptResults] = useState<StrategyOptimizationCandidate[] | null>(null);
+
+  // Encrypted Exchange Live/Testnet Bridge state
+  const [exKeyDraft, setExKeyDraft] = useState('');
+  const [exSecretDraft, setExSecretDraft] = useState('');
+  const [exPassDraft, setExPassDraft] = useState('');
+  const [exSaving, setExSaving] = useState(false);
+  const [exSyncing, setExSyncing] = useState(false);
+  const [exError, setExError] = useState<string | null>(null);
+  const [exNotice, setExNotice] = useState<string | null>(null);
+  const [exSnapshot, setExSnapshot] = useState<ExchangeAccountSnapshot | null>(null);
+  const [exOrderSide, setExOrderSide] = useState<'long' | 'short'>('long');
+  const [exOrderUsd, setExOrderUsd] = useState('50');
+  const [exOrderSlPct, setExOrderSlPct] = useState('2.5');
+  const [exOrderTpPct, setExOrderTpPct] = useState('5');
+  const [exOrderConfirm, setExOrderConfirm] = useState(false);
+  const [exOrdering, setExOrdering] = useState(false);
 
   // AI Trade Post-Mortem Review state
   const [reviewLoading, setReviewLoading] = useState<boolean>(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [reviewResult, setReviewResult] = useState<QuantReviewResponse | null>(null);
 
+  const portfolioRisk = settings.portfolioRisk ?? DEFAULT_PORTFOLIO_RISK;
+
   const loadCryptoScanner = async (refresh = false) => {
     setScannerLoading(true);
     setScannerError(null);
     try {
-      const res = await fetchCryptoAlphaScanner(refresh);
-      setScannerItems(res.items || []);
-      setScannerProvider(res.provider || '');
-      setScannerTotal(res.totalTracked || res.items?.length || 0);
+      const [scanRes, macroRes] = await Promise.allSettled([
+        fetchCryptoAlphaScanner(refresh),
+        fetchCryptoMacroOverview(),
+      ]);
+      if (scanRes.status === 'fulfilled') {
+        setScannerItems(scanRes.value.items || []);
+        setScannerProvider(scanRes.value.provider || '');
+        setScannerTotal(scanRes.value.totalTracked || scanRes.value.items?.length || 0);
+      } else {
+        throw scanRes.reason;
+      }
+      if (macroRes.status === 'fulfilled') {
+        setMacroOverview(macroRes.value);
+      }
     } catch (err) {
       setScannerError(err instanceof Error ? err.message : '加密衍生品扫描失败');
     } finally {
@@ -186,7 +247,90 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, activeTab]);
 
-  const handleRunAIReview = async (source: 'paper' | 'backtest') => {
+  const handleRunOptimizer = () => {
+    const top = optimizeStrategyParameters(candles, strategyConfig, timeframe, market);
+    setOptResults(top);
+  };
+
+  const handleSaveExchangeSecrets = async () => {
+    setExSaving(true);
+    setExError(null);
+    setExNotice(null);
+    try {
+      if (exKeyDraft.trim()) await onSaveSecret('exchangeApiKey', exKeyDraft.trim());
+      if (exSecretDraft.trim()) await onSaveSecret('exchangeApiSecret', exSecretDraft.trim());
+      if (exPassDraft.trim()) await onSaveSecret('exchangePassphrase', exPassDraft.trim());
+      setExKeyDraft('');
+      setExSecretDraft('');
+      setExPassDraft('');
+      setExNotice('交易所密钥已通过 AES-256-GCM 加密保存至当前账号');
+    } catch (err) {
+      setExError(err instanceof Error ? err.message : '保存密钥失败');
+    } finally {
+      setExSaving(false);
+    }
+  };
+
+  const handleSyncExchange = async () => {
+    setExSyncing(true);
+    setExError(null);
+    setExNotice(null);
+    try {
+      const snap = await fetchExchangeAccount();
+      setExSnapshot(snap);
+      setExNotice(
+        `同步成功 (${snap.exchangeId.toUpperCase()} ${snap.testnet ? '测试网' : '实盘'})`
+      );
+    } catch (err) {
+      setExError(err instanceof Error ? err.message : '同步交易所账户失败');
+    } finally {
+      setExSyncing(false);
+    }
+  };
+
+  const handlePlaceExchangeOrder = async () => {
+    const usd = parseFloat(exOrderUsd);
+    if (!exOrderConfirm || !Number.isFinite(usd) || usd <= 0 || currentPrice <= 0) return;
+    setExOrdering(true);
+    setExError(null);
+    setExNotice(null);
+    try {
+      const slPct = Math.max(0, parseFloat(exOrderSlPct) || 0);
+      const tpPct = Math.max(0, parseFloat(exOrderTpPct) || 0);
+      const stopLoss =
+        slPct > 0
+          ? exOrderSide === 'long'
+            ? currentPrice * (1 - slPct / 100)
+            : currentPrice * (1 + slPct / 100)
+          : 0;
+      const takeProfit =
+        tpPct > 0
+          ? exOrderSide === 'long'
+            ? currentPrice * (1 + tpPct / 100)
+            : currentPrice * (1 - tpPct / 100)
+          : 0;
+      const res = await placeExchangeOrder({
+        symbol,
+        side: exOrderSide,
+        notionalUsd: usd,
+        referencePrice: currentPrice,
+        stopLoss,
+        takeProfit,
+        confirmed: true,
+      });
+      setExOrderConfirm(false);
+      setExNotice(
+        `✓ 已下单 ${res.symbol} ${res.side.toUpperCase()} qty=${res.qty} ($${res.notionalUsd}) · 单号 ${res.orderId}`
+      );
+      void handleSyncExchange();
+    } catch (err) {
+      setExError(err instanceof Error ? err.message : '下单失败');
+    } finally {
+      setExOrdering(false);
+    }
+  };
+
+  const handleRunAIReview = async (source: 'paper' | 'backtest' | 'exchange') => {
     setReviewLoading(true);
     setReviewError(null);
     try {
@@ -203,6 +347,16 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                 pnl: t.pnl,
                 pnlPct: t.pnlPct,
                 exitReason: t.exitReason,
+              }))
+            : source === 'exchange'
+            ? (exSnapshot?.recentFills || []).map((f) => ({
+                symbol: f.symbol,
+                side: f.side,
+                entryPrice: f.entryPrice,
+                exitPrice: f.exitPrice,
+                pnl: f.pnl,
+                pnlPct: f.pnlPct,
+                reason: f.reason,
               }))
             : undefined,
       });
@@ -344,6 +498,21 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               {scannerItems.filter((i) => i.tag !== 'neutral').length > 0
                 ? `${scannerItems.filter((i) => i.tag !== 'neutral').length} 异动`
                 : '费率·OI'}
+            </span>
+          </button>
+
+          <button
+            className={`tv-quant-tab ${activeTab === 'exchange' ? 'active' : ''}`}
+            onClick={() => onChangeTab('exchange')}
+          >
+            <Link2 size={13} />
+            <span>实盘桥接</span>
+            <span className="tv-quant-tab-meta">
+              {secretStatus.exchangeApiKey?.configured
+                ? `${(settings.exchangeId || 'bybit').toUpperCase()}·${
+                    settings.exchangeTestnet !== false ? '测试网' : '实盘'
+                  }`
+                : 'OKX/Bybit/Gate'}
             </span>
           </button>
         </div>
@@ -790,6 +959,16 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               <button
                 className="tv-btn"
                 style={{ height: 22, fontSize: 11, padding: '0 8px' }}
+                disabled={candles.length < 30}
+                onClick={handleRunOptimizer}
+                title="自动网格搜索并按样本外表现 (Walk-Forward 30%) + 夏普排序，防过拟合"
+              >
+                <Sliders size={11} />
+                <span>一键寻优</span>
+              </button>
+              <button
+                className="tv-btn"
+                style={{ height: 22, fontSize: 11, padding: '0 8px' }}
                 disabled={reviewLoading || backtestResult.trades.length === 0}
                 onClick={() => void handleRunAIReview('backtest')}
                 title="使用已配置的 AI (L3/L2) 诊断当前回测结果并给出参数优化建议"
@@ -802,6 +981,94 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               {activeStrategyMeta.desc} · 含滑点 {strategyConfig.slippageBps}bps
             </span>
           </div>
+
+          {optResults && activeTab === 'backtest' && (
+            <div
+              style={{
+                margin: '4px 10px',
+                padding: '6px 8px',
+                borderRadius: 6,
+                border: '1px solid var(--border)',
+                background: 'var(--bg-panel)',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-bright)' }}>
+                  Walk-Forward 参数寻优 Top {optResults.length}（优先样本外有效，防过拟合）
+                </span>
+                <button
+                  className="tv-btn tv-btn-icon"
+                  style={{ width: 20, height: 20 }}
+                  onClick={() => setOptResults(null)}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+              {optResults.length === 0 ? (
+                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                  当前周期成交笔数不足 3 笔，请切换更小周期（如 15m/1H）后再寻优
+                </div>
+              ) : (
+                <table className="tv-quant-table tabular-nums">
+                  <thead>
+                    <tr>
+                      <th>参数组合</th>
+                      <th>总收益</th>
+                      <th>样本外(30%)</th>
+                      <th>胜率 / PF</th>
+                      <th>最大回撤</th>
+                      <th>验证</th>
+                      <th style={{ textAlign: 'right' }}>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {optResults.map((cand, idx) => (
+                      <tr key={idx}>
+                        <td style={{ fontSize: 11.5 }}>{cand.label}</td>
+                        <td className={cand.netProfitPct >= 0 ? 'text-up' : 'text-down'}>
+                          {cand.netProfitPct >= 0 ? '+' : ''}
+                          {cand.netProfitPct.toFixed(1)}%
+                        </td>
+                        <td
+                          style={{ fontWeight: 700 }}
+                          className={cand.outOfSamplePnlPct >= 0 ? 'text-up' : 'text-down'}
+                        >
+                          {cand.outOfSamplePnlPct >= 0 ? '+' : ''}
+                          {cand.outOfSamplePnlPct.toFixed(1)}%
+                        </td>
+                        <td>
+                          {cand.winRate.toFixed(0)}% / {cand.profitFactor.toFixed(2)}
+                        </td>
+                        <td className="text-down">-{cand.maxDrawdownPct.toFixed(1)}%</td>
+                        <td
+                          className={
+                            cand.verdict === 'robust'
+                              ? 'text-up'
+                              : cand.verdict === 'overfit'
+                              ? 'text-down'
+                              : ''
+                          }
+                        >
+                          {cand.verdictLabel}
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <button
+                            className="tv-preset-chip active"
+                            onClick={() => {
+                              onUpdateStrategy(cand.patch);
+                              setOptResults(null);
+                            }}
+                          >
+                            套用
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
 
           {(reviewError || reviewResult) && activeTab === 'backtest' && (
             <div
@@ -1414,6 +1681,96 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               <Server size={13} />
               <span>部署 {info.displayCode} 到后台运行</span>
             </button>
+
+            {/* Account-level Risk Guardrails + 7x24 Crypto Scanner Auto-Push */}
+            <div
+              style={{
+                marginTop: 6,
+                paddingTop: 6,
+                borderTop: '1px dashed var(--border)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 5,
+              }}
+            >
+              <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-bright)', display: 'flex', alignItems: 'center', gap: 5 }}>
+                <ShieldAlert size={12} style={{ color: '#f59e0b' }} />
+                <span>账户级风控熔断</span>
+                <input
+                  type="checkbox"
+                  style={{ marginLeft: 'auto' }}
+                  checked={portfolioRisk.enabled}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      portfolioRisk: { ...portfolioRisk, enabled: e.target.checked },
+                    })
+                  }
+                />
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4 }}>
+                <label className="tv-qparam" title="最大同时持仓数量（防同向山寨连环爆损）">
+                  <span>上限</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={20}
+                    value={portfolioRisk.maxOpenPositions}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        portfolioRisk: {
+                          ...portfolioRisk,
+                          maxOpenPositions: Math.max(0, Number(e.target.value) || 0),
+                        },
+                      })
+                    }
+                  />
+                </label>
+                <label className="tv-qparam" title="UTC 单日已实现亏损达此百分比自动熔断">
+                  <span>日损%</span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    min={0}
+                    max={30}
+                    value={portfolioRisk.dailyLossLimitPct}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        portfolioRisk: {
+                          ...portfolioRisk,
+                          dailyLossLimitPct: Math.max(0, Number(e.target.value) || 0),
+                        },
+                      })
+                    }
+                  />
+                </label>
+                <label className="tv-qparam" title="连续止损笔数触发冷静期/仓位减半">
+                  <span>连亏</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    value={portfolioRisk.maxConsecutiveLosses}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        portfolioRisk: {
+                          ...portfolioRisk,
+                          maxConsecutiveLosses: Math.max(0, Number(e.target.value) || 0),
+                        },
+                      })
+                    }
+                  />
+                </label>
+              </div>
+
+              <label className="tv-qparam-check" style={{ marginTop: 2 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.cryptoScannerAutoPush)}
+                  onChange={(e) => onUpdateSettings({ cryptoScannerAutoPush: e.target.checked })}
+                />
+                <span>雷达 7×24 自动推送 (Alpha≥{settings.cryptoScannerMinScore ?? 85})</span>
+              </label>
+            </div>
           </div>
 
           {/* Right: Daemon Status + Deployed Tasks / Signal Logs */}
@@ -1602,9 +1959,51 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
         </div>
       )}
 
-      {/* TAB 4: CRYPTO DERIVATIVES ALPHA SCANNER */}
+      {/* TAB 4: CRYPTO DERIVATIVES ALPHA SCANNER + MACRO BAR */}
       {activeTab === 'scanner' && (
         <div className="tv-quant-body">
+          {macroOverview && (
+            <div className="tv-quant-kpis tabular-nums" style={{ padding: '5px 10px' }}>
+              {macroOverview.fearGreed && (
+                <div className="tv-qkpi">
+                  <span className="tv-qkpi-lbl">恐慌贪婪指数 (F&G)</span>
+                  <span
+                    className={`tv-qkpi-val ${
+                      macroOverview.fearGreed.value <= 25
+                        ? 'text-down'
+                        : macroOverview.fearGreed.value >= 75
+                        ? 'text-up'
+                        : ''
+                    }`}
+                  >
+                    {macroOverview.fearGreed.value} · {macroOverview.fearGreed.zhLabel}
+                  </span>
+                </div>
+              )}
+              <div className="tv-qkpi" title={macroOverview.regime.hint}>
+                <span className="tv-qkpi-lbl">市场结构阶段</span>
+                <span className="tv-qkpi-val">{macroOverview.regime.label}</span>
+              </div>
+              <div className="tv-qkpi">
+                <span className="tv-qkpi-lbl">BTC vs 山寨中位数</span>
+                <span className="tv-qkpi-val">
+                  BTC {macroOverview.regime.btcChange24h >= 0 ? '+' : ''}
+                  {macroOverview.regime.btcChange24h.toFixed(2)}% / Alt{' '}
+                  {macroOverview.regime.altMedianChange24h >= 0 ? '+' : ''}
+                  {macroOverview.regime.altMedianChange24h.toFixed(2)}%
+                </span>
+              </div>
+              <div className="tv-qkpi">
+                <span className="tv-qkpi-lbl">BTC 持仓占比 / 均费率</span>
+                <span className="tv-qkpi-val">
+                  {macroOverview.regime.btcOiSharePct.toFixed(1)}% ·{' '}
+                  {macroOverview.regime.avgFundingPct >= 0 ? '+' : ''}
+                  {macroOverview.regime.avgFundingPct.toFixed(4)}%
+                </span>
+              </div>
+            </div>
+          )}
+
           <div className="tv-quant-subbar" style={{ padding: '6px 10px' }}>
             <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
               {(
@@ -1670,6 +2069,7 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                         <th>标记价</th>
                         <th>24h 涨跌</th>
                         <th>资金费率 (8h / 年化)</th>
+                        <th>永续基差</th>
                         <th>未平仓 OI</th>
                         <th>24h 成交额</th>
                         <th>Alpha 评分</th>
@@ -1718,6 +2118,18 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                               {item.fundingPct.toFixed(4)}% ({item.fundingAnnualizedPct >= 0 ? '+' : ''}
                               {item.fundingAnnualizedPct.toFixed(0)}%)
                             </td>
+                            <td
+                              className={
+                                (item.basisPct ?? 0) <= -0.08
+                                  ? 'text-up'
+                                  : (item.basisPct ?? 0) >= 0.1
+                                  ? 'text-down'
+                                  : ''
+                              }
+                            >
+                              {(item.basisPct ?? 0) >= 0 ? '+' : ''}
+                              {(item.basisPct ?? 0).toFixed(2)}%
+                            </td>
                             <td>{fmtM(item.openInterestUsd)}</td>
                             <td>{fmtM(item.volume24hUsd)}</td>
                             <td style={{ fontWeight: 700 }}>{item.alphaScore}</td>
@@ -1733,6 +2145,348 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                 );
               })()
             )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: ENCRYPTED EXCHANGE LIVE / TESTNET BRIDGE */}
+      {activeTab === 'exchange' && (
+        <div className="tv-quant-body tv-paper-grid">
+          {/* Left: Exchange Config + Encrypted Keys + Capped Confirmed Order Ticket */}
+          <div className="tv-paper-ticket" style={{ gap: 6, overflowY: 'auto' }}>
+            <div className="tv-paper-ticket-head">
+              <span style={{ fontWeight: 700, fontSize: 12.5, color: 'var(--text-bright)' }}>
+                交易所桥接（AES-256 加密）
+              </span>
+              <span style={{ fontSize: 11, color: settings.exchangeTestnet !== false ? '#26a69a' : '#ef5350', fontWeight: 700 }}>
+                {settings.exchangeTestnet !== false ? '测试网安全模式' : '⚠ 实盘模式'}
+              </span>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+              <select
+                className="tv-slot-provider-select"
+                style={{ height: 26 }}
+                value={settings.exchangeId || 'bybit'}
+                onChange={(e) => onUpdateSettings({ exchangeId: e.target.value as ExchangeId })}
+              >
+                <option value="bybit">Bybit v5 永续</option>
+                <option value="okx">OKX v5 永续</option>
+                <option value="gate">Gate.io v4 永续</option>
+              </select>
+
+              <label className="tv-qparam" title="服务端强制单笔下单金额上限，超限自动拦截">
+                <span>限额$</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={50000}
+                  value={settings.exchangeMaxOrderUsd ?? 100}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      exchangeMaxOrderUsd: Math.max(5, Number(e.target.value) || 100),
+                    })
+                  }
+                />
+              </label>
+            </div>
+
+            <label className="tv-qparam-check">
+              <input
+                type="checkbox"
+                checked={settings.exchangeTestnet !== false}
+                onChange={(e) => onUpdateSettings({ exchangeTestnet: e.target.checked })}
+              />
+              <span>使用测试网 / 模拟盘环境（强烈建议先开测试网）</span>
+            </label>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <input
+                className="tv-input"
+                style={{ height: 26, fontSize: 11.5 }}
+                type="password"
+                value={exKeyDraft}
+                onChange={(e) => setExKeyDraft(e.target.value)}
+                placeholder={
+                  secretStatus.exchangeApiKey?.configured
+                    ? `API Key 已保存 (${secretStatus.exchangeApiKey.masked})`
+                    : '输入交易所 API Key...'
+                }
+              />
+              <input
+                className="tv-input"
+                style={{ height: 26, fontSize: 11.5 }}
+                type="password"
+                value={exSecretDraft}
+                onChange={(e) => setExSecretDraft(e.target.value)}
+                placeholder={
+                  secretStatus.exchangeApiSecret?.configured
+                    ? `API Secret 已保存 (${secretStatus.exchangeApiSecret.masked})`
+                    : '输入交易所 API Secret...'
+                }
+              />
+              {(settings.exchangeId || 'bybit') === 'okx' && (
+                <input
+                  className="tv-input"
+                  style={{ height: 26, fontSize: 11.5 }}
+                  type="password"
+                  value={exPassDraft}
+                  onChange={(e) => setExPassDraft(e.target.value)}
+                  placeholder={
+                    secretStatus.exchangePassphrase?.configured
+                      ? `Passphrase 已保存 (${secretStatus.exchangePassphrase.masked})`
+                      : 'OKX API Passphrase...'
+                  }
+                />
+              )}
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  className="tv-btn tv-btn-primary"
+                  style={{ height: 26, fontSize: 11.5, flex: 1, justifyContent: 'center' }}
+                  disabled={
+                    exSaving || (!exKeyDraft.trim() && !exSecretDraft.trim() && !exPassDraft.trim())
+                  }
+                  onClick={() => void handleSaveExchangeSecrets()}
+                >
+                  {exSaving ? '保存中...' : '加密保存密钥'}
+                </button>
+                {secretStatus.exchangeApiKey?.configured && (
+                  <button
+                    className="tv-btn"
+                    style={{ height: 26, fontSize: 11 }}
+                    onClick={async () => {
+                      await onDeleteSecret('exchangeApiKey');
+                      await onDeleteSecret('exchangeApiSecret');
+                      await onDeleteSecret('exchangePassphrase');
+                      setExSnapshot(null);
+                      setExNotice('已清除交易所密钥');
+                    }}
+                  >
+                    清除
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Capped Manual Confirmed Order Ticket */}
+            <div style={{ borderTop: '1px dashed var(--border)', paddingTop: 6, display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-bright)' }}>
+                限额一键下单 · {info.displayCode} (上限 ${settings.exchangeMaxOrderUsd ?? 100})
+              </div>
+              <div className="tv-seg-group" style={{ width: '100%' }}>
+                <button
+                  className={`tv-seg-btn ${exOrderSide === 'long' ? 'active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setExOrderSide('long')}
+                >
+                  市价做多
+                </button>
+                <button
+                  className={`tv-seg-btn ${exOrderSide === 'short' ? 'active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setExOrderSide('short')}
+                >
+                  市价做空
+                </button>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4 }}>
+                <label className="tv-qparam">
+                  <span>金额$</span>
+                  <input
+                    type="number"
+                    min={5}
+                    value={exOrderUsd}
+                    onChange={(e) => setExOrderUsd(e.target.value)}
+                  />
+                </label>
+                <label className="tv-qparam">
+                  <span>止损%</span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    min={0}
+                    value={exOrderSlPct}
+                    onChange={(e) => setExOrderSlPct(e.target.value)}
+                  />
+                </label>
+                <label className="tv-qparam">
+                  <span>止盈%</span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    min={0}
+                    value={exOrderTpPct}
+                    onChange={(e) => setExOrderTpPct(e.target.value)}
+                  />
+                </label>
+              </div>
+              <label className="tv-qparam-check">
+                <input
+                  type="checkbox"
+                  checked={exOrderConfirm}
+                  onChange={(e) => setExOrderConfirm(e.target.checked)}
+                />
+                <span>我已人工核对价格与风险，确认发单</span>
+              </label>
+              <button
+                className={`tv-btn ${exOrderSide === 'long' ? 'tv-paper-exec-buy' : 'tv-paper-exec-sell'}`}
+                style={{ height: 28, justifyContent: 'center', fontWeight: 700 }}
+                disabled={exOrdering || !exOrderConfirm || currentPrice <= 0}
+                onClick={() => void handlePlaceExchangeOrder()}
+              >
+                {exOrdering
+                  ? '发单中...'
+                  : `确认${exOrderSide === 'long' ? '做多' : '做空'} $${exOrderUsd}`}
+              </button>
+            </div>
+          </div>
+
+          {/* Right: Live/Testnet Account Balance, Open Positions, Recent Fills + AI Review */}
+          <div className="tv-paper-ledger">
+            <div className="tv-paper-acct-bar tabular-nums">
+              <div className="tv-paper-stat">
+                <span>账户总净值</span>
+                <strong>
+                  {exSnapshot ? `$${exSnapshot.totalEquity.toFixed(2)}` : '--'}
+                </strong>
+              </div>
+              <div className="tv-paper-stat">
+                <span>可用保证金</span>
+                <strong>
+                  {exSnapshot ? `$${exSnapshot.availableUsd.toFixed(2)}` : '--'}
+                </strong>
+              </div>
+              <div className="tv-paper-stat">
+                <span>未实现盈亏</span>
+                <strong
+                  className={
+                    !exSnapshot ? '' : exSnapshot.unrealizedPnl >= 0 ? 'text-up' : 'text-down'
+                  }
+                >
+                  {exSnapshot ? fmtUsd(exSnapshot.unrealizedPnl) : '--'}
+                </strong>
+              </div>
+
+              <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 6 }}>
+                <button
+                  className="tv-btn active"
+                  style={{ height: 24, fontSize: 11 }}
+                  disabled={exSyncing}
+                  onClick={() => void handleSyncExchange()}
+                >
+                  <RefreshCw size={11} />
+                  <span>{exSyncing ? '同步中...' : '同步账户'}</span>
+                </button>
+                <button
+                  className="tv-btn"
+                  style={{ height: 24, fontSize: 11 }}
+                  disabled={reviewLoading || !exSnapshot || exSnapshot.recentFills.length === 0}
+                  onClick={() => void handleRunAIReview('exchange')}
+                  title="用 AI 诊断交易所真实已平仓记录"
+                >
+                  <Sparkles size={11} />
+                  <span>{reviewLoading ? '复盘中...' : 'AI 复盘实盘'}</span>
+                </button>
+              </div>
+            </div>
+
+            {exError && (
+              <div style={{ padding: '4px 10px', fontSize: 11.5 }} className="text-down">
+                ✕ {exError}
+              </div>
+            )}
+            {exNotice && (
+              <div style={{ padding: '4px 10px', fontSize: 11.5, color: '#26a69a' }}>
+                {exNotice}
+              </div>
+            )}
+
+            {(reviewError || reviewResult) && activeTab === 'exchange' && (
+              <div
+                style={{
+                  margin: '4px 10px',
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  border: '1px solid var(--border)',
+                  background: 'var(--bg-panel)',
+                  fontSize: 12,
+                  lineHeight: 1.55,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <span style={{ fontWeight: 700, color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <Sparkles size={12} />
+                    <span>AI 实盘成交深度复盘</span>
+                  </span>
+                  <button
+                    className="tv-btn tv-btn-icon"
+                    style={{ width: 20, height: 20 }}
+                    onClick={() => {
+                      setReviewResult(null);
+                      setReviewError(null);
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+                {reviewError ? (
+                  <div className="text-down">{reviewError}</div>
+                ) : (
+                  <div style={{ whiteSpace: 'pre-wrap', maxHeight: 150, overflowY: 'auto' }}>
+                    {reviewResult?.report}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="tv-quant-scroll">
+              {!exSnapshot ? (
+                <div className="tv-quant-empty">
+                  在左侧保存只读/交易 API Key 后，点击右上角「同步账户」即可查看真实/测试网持仓与已平仓盈亏，并支持 AI 实盘复盘
+                </div>
+              ) : exSnapshot.positions.length === 0 && exSnapshot.recentFills.length === 0 ? (
+                <div className="tv-quant-empty">当前账户暂无永续持仓与近期平仓记录</div>
+              ) : (
+                <table className="tv-quant-table tabular-nums">
+                  <thead>
+                    <tr>
+                      <th>合约</th>
+                      <th>方向 / 杠杆</th>
+                      <th>数量</th>
+                      <th>开仓 / 标记价</th>
+                      <th style={{ textAlign: 'right' }}>未实现盈亏</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {exSnapshot.positions.map((p, i) => (
+                      <tr key={`${p.symbol}_${i}`}>
+                        <td>
+                          <button
+                            className="tv-slot-link-btn"
+                            onClick={() => onSelectSymbol(p.symbol, 'crypto')}
+                          >
+                            {p.symbol}
+                          </button>
+                        </td>
+                        <td>
+                          {p.side === 'long' ? '多' : '空'} · {p.leverage}x
+                        </td>
+                        <td>{p.qty}</td>
+                        <td>
+                          {p.entryPrice} / {p.markPrice}
+                        </td>
+                        <td
+                          style={{ textAlign: 'right', fontWeight: 700 }}
+                          className={p.unrealizedPnl >= 0 ? 'text-up' : 'text-down'}
+                        >
+                          {fmtUsd(p.unrealizedPnl)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         </div>
       )}

@@ -86,6 +86,9 @@ const EMPTY_DRAFTS: Record<SecretFieldName, string> = {
   jevApiKey: '',
   proxyUrl: '',
   webhookUrl: '',
+  exchangeApiKey: '',
+  exchangeApiSecret: '',
+  exchangePassphrase: '',
 };
 
 const MODULE_META_LIST: Array<{

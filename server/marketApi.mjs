@@ -28,7 +28,14 @@ import {
   runUserTasksNow,
   startStrategyDaemon,
 } from './strategyDaemon.mjs';
-import { normalizePaperAccount } from './strategyEngine.mjs';
+import {
+  evaluatePortfolioRiskGuard,
+  normalizePaperAccount,
+} from './strategyEngine.mjs';
+import {
+  fetchExchangeAccountSnapshot,
+  placeCappedExchangeOrder,
+} from './exchangeBridge.mjs';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -2435,6 +2442,7 @@ export async function screenNewsWithJevForVault(vault, article) {
 }
 
 let cryptoScannerCache = { ts: 0, provider: '', items: [] };
+let fearGreedCache = { ts: 0, data: null };
 
 function classifyCryptoDerivativeItem(raw) {
   const fundingRate = Number(raw.fundingRate) || 0;
@@ -2444,6 +2452,9 @@ function classifyCryptoDerivativeItem(raw) {
   const openInterestUsd = Number(raw.openInterestUsd) || 0;
   const volume24hUsd = Number(raw.volume24hUsd) || 0;
   const oiToVol = volume24hUsd > 0 ? openInterestUsd / volume24hUsd : 0;
+  const markPrice = Number(raw.markPrice) || Number(raw.lastPrice) || 0;
+  const indexPrice = Number(raw.indexPrice) || 0;
+  const basisPct = indexPrice > 0 && markPrice > 0 ? ((markPrice - indexPrice) / indexPrice) * 100 : 0;
 
   let tag = 'neutral';
   let tagLabel = '常态观望';
@@ -2456,7 +2467,7 @@ function classifyCryptoDerivativeItem(raw) {
     score = Math.min(98, Math.round(70 + Math.abs(fundingPct) * 400 + Math.max(0, change24hPct) * 2));
     rationale = `空头费率 ${fundingPct.toFixed(4)}%/8h（年化 ${fundingAnnualizedPct.toFixed(
       0
-    )}%），价格拒绝下跌，空头拥挤易触发轧空`;
+    )}%${basisPct < -0.05 ? ` · 贴水 ${basisPct.toFixed(2)}%` : ''}），价格拒绝下跌，空头拥挤易触发轧空`;
   } else if (change24hPct >= 4.0 && fundingPct < 0.035 && volume24hUsd >= 40_000_000) {
     tag = 'momentum_breakout';
     tagLabel = '⚡ 资金突破';
@@ -2482,8 +2493,10 @@ function classifyCryptoDerivativeItem(raw) {
 
   return {
     symbol: raw.symbol,
-    markPrice: Number(raw.markPrice) || Number(raw.lastPrice) || 0,
-    lastPrice: Number(raw.lastPrice) || Number(raw.markPrice) || 0,
+    markPrice,
+    indexPrice,
+    basisPct,
+    lastPrice: Number(raw.lastPrice) || markPrice,
     change24hPct,
     fundingRate,
     fundingPct,
@@ -2517,6 +2530,7 @@ async function fetchCryptoScannerFromBybit(proxyCfg) {
         symbol: item.symbol,
         lastPrice: parseFloat(item.lastPrice),
         markPrice: parseFloat(item.markPrice || item.lastPrice),
+        indexPrice: parseFloat(item.indexPrice) || 0,
         change24hPct: (parseFloat(item.price24hPcnt) || 0) * 100,
         fundingRate: parseFloat(item.fundingRate) || 0,
         nextFundingTime: Number(item.nextFundingTime) || 0,
@@ -2549,6 +2563,7 @@ async function fetchCryptoScannerFromGate(proxyCfg) {
         symbol,
         lastPrice: last,
         markPrice: mark,
+        indexPrice: parseFloat(item.index_price) || 0,
         change24hPct: parseFloat(item.change_percentage) || 0,
         fundingRate: parseFloat(item.funding_rate) || 0,
         nextFundingTime: 0,
@@ -2651,6 +2666,121 @@ export async function fetchCryptoDerivativesForVault(symbol, vault) {
   }
 }
 
+export async function fetchCryptoMacroOverview(proxyCfg) {
+  let fearGreed = null;
+  const now = Date.now();
+  if (fearGreedCache.data && now - fearGreedCache.ts < 600_000) {
+    fearGreed = fearGreedCache.data;
+  } else {
+    try {
+      const txt = await safeFetchText(
+        'https://api.alternative.me/fng/?limit=2',
+        { Accept: 'application/json' },
+        { retries: 0, proxyCfg, timeoutMs: 6000 }
+      );
+      const json = JSON.parse(txt || '{}');
+      const cur = json?.data?.[0];
+      const prev = json?.data?.[1];
+      if (cur) {
+        const val = Number(cur.value);
+        const zhMap = {
+          'Extreme Fear': '极度恐慌',
+          Fear: '恐慌',
+          Neutral: '中性',
+          Greed: '贪婪',
+          'Extreme Greed': '极度贪婪',
+        };
+        fearGreed = {
+          value: val,
+          classification: cur.value_classification || '',
+          zhLabel: zhMap[cur.value_classification] || cur.value_classification || '',
+          prevValue: prev ? Number(prev.value) : val,
+        };
+        fearGreedCache = { ts: now, data: fearGreed };
+      }
+    } catch {
+      // optional macro indicator
+    }
+  }
+
+  let regime = {
+    btcChange24h: 0,
+    altMedianChange24h: 0,
+    btcOiSharePct: 0,
+    avgFundingPct: 0,
+    label: '常态震荡',
+    hint: '等待方向选择',
+  };
+
+  try {
+    const scan = await scanCryptoDerivativesMarket(proxyCfg);
+    const items = scan.items || [];
+    const btc = items.find((x) => x.symbol === 'BTCUSDT');
+    const alts = items.filter((x) => x.symbol !== 'BTCUSDT' && x.symbol !== 'ETHUSDT').slice(0, 20);
+    const btcChg = btc?.change24hPct ?? 0;
+    const altSorted = alts.map((a) => a.change24hPct).sort((a, b) => a - b);
+    const altMed = altSorted.length > 0 ? altSorted[Math.floor(altSorted.length / 2)] : 0;
+    const totalOi = items.reduce((s, x) => s + (x.openInterestUsd || 0), 0);
+    const btcOiSharePct = totalOi > 0 && btc ? (btc.openInterestUsd / totalOi) * 100 : 0;
+    const avgFundingPct =
+      items.length > 0
+        ? items.reduce((s, x) => s + (x.fundingPct || 0), 0) / items.length
+        : 0;
+
+    let label = '均衡震荡';
+    let hint = 'BTC 与主流山寨节奏相近，按个币结构交易';
+    if (btcChg - altMed >= 2.0) {
+      label = 'BTC 吸血期';
+      hint = '资金集中大饼，山寨偏弱，优先做 BTC 或减少山寨多单';
+    } else if (altMed - btcChg >= 2.0 && altMed > 0) {
+      label = '山寨强势期';
+      hint = '风险偏好扩散，强势山寨突破赔率更高';
+    } else if (btcChg >= 2.5 && altMed >= 2.5) {
+      label = '全市场共振上涨';
+      hint = '多头趋势顺畅，顺势持有并开启移动止盈';
+    } else if (btcChg <= -2.5 && altMed <= -2.5) {
+      label = '全市场共振回撤';
+      hint = '系统性去杠杆阶段，严控多单仓位或等待超跌极值';
+    }
+
+    regime = {
+      btcChange24h: btcChg,
+      altMedianChange24h: altMed,
+      btcOiSharePct,
+      avgFundingPct,
+      label,
+      hint,
+    };
+  } catch {
+    // ignore if scanner unavailable
+  }
+
+  return {
+    fearGreed,
+    regime,
+    updatedAt: Math.floor(now / 1000),
+  };
+}
+
+async function exchangeHttpRequest(url, { method = 'GET', headers = {}, body, timeoutMs = 12000 }, proxyCfg) {
+  if (proxyCfg?.enabled && proxyCfg.url?.trim()) {
+    return fetchThroughHttpProxy(url, proxyCfg.url.trim(), headers, timeoutMs, method, body);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method,
+      headers: { 'User-Agent': BROWSER_UA, ...headers },
+      body,
+      signal: controller.signal,
+    });
+    return { status: res.status, text: await res.text() };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function ensureStrategyDaemonStarted() {
   startStrategyDaemon({
     fetchCandles: fetchMarketCandlesForVault,
@@ -2659,6 +2789,7 @@ export function ensureStrategyDaemonStarted() {
     collectNews: collectNewsForVault,
     screenJev: screenNewsWithJevForVault,
     fetchCryptoDerivatives: fetchCryptoDerivativesForVault,
+    scanCryptoMarket: (vault) => scanCryptoDerivativesMarket(getUserProxyConfig(vault || {})),
   });
 }
 
@@ -3104,11 +3235,13 @@ export async function handleApiRequest(req, res) {
     // 7x24 Server-side Quant Strategy Daemon endpoints (per authenticated Google account)
     if (parsed.pathname === '/api/quant/daemon' && req.method === 'GET') {
       ensureStrategyDaemonStarted();
+      const paperAccount = normalizePaperAccount(vault.preferences?.paperAccount);
       sendJson(200, {
         daemon: getDaemonRuntimeStats(),
         tasks: Array.isArray(vault.serverTasks) ? vault.serverTasks : [],
         events: Array.isArray(vault.serverEvents) ? vault.serverEvents : [],
-        paperAccount: normalizePaperAccount(vault.preferences?.paperAccount),
+        paperAccount,
+        riskGuard: evaluatePortfolioRiskGuard(paperAccount, vault.preferences?.portfolioRisk),
         priceAlerts: Array.isArray(vault.preferences?.priceAlerts)
           ? vault.preferences.priceAlerts
           : [],
@@ -3174,23 +3307,85 @@ export async function handleApiRequest(req, res) {
       return true;
     }
 
-    // AI Trade Post-Mortem Review (diagnoses paper trading or backtest trades via L3/L2/L1)
+    // Crypto Macro Sentiment & Market Structure (Fear & Greed + BTC vs Alts Regime)
+    if (parsed.pathname === '/api/crypto/macro' && req.method === 'GET') {
+      const macro = await fetchCryptoMacroOverview(userProxy);
+      sendJson(200, macro);
+      return true;
+    }
+
+    // Encrypted Exchange Bridge: Read-only Account, Positions & Recent Fills Sync (Bybit / OKX / Gate)
+    if (parsed.pathname === '/api/exchange/account' && req.method === 'GET') {
+      const exchangeId = String(vault.preferences?.exchangeId || 'bybit').trim();
+      const testnet = vault.preferences?.exchangeTestnet !== false;
+      const apiKey = String(vault.secrets?.exchangeApiKey || '').trim();
+      const apiSecret = String(vault.secrets?.exchangeApiSecret || '').trim();
+      const passphrase = String(vault.secrets?.exchangePassphrase || '').trim();
+      const snap = await fetchExchangeAccountSnapshot(
+        { exchangeId, apiKey, apiSecret, passphrase, testnet },
+        (url, opts) => exchangeHttpRequest(url, opts, userProxy)
+      );
+      sendJson(200, snap);
+      return true;
+    }
+
+    // Encrypted Exchange Bridge: User-Confirmed Capped Order Execution (enforces server-side maxOrderUsd)
+    if (parsed.pathname === '/api/exchange/order' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      if (body.confirmed !== true) {
+        sendJson(400, { error: '实盘/测试网下单必须显式勾选人工确认 (confirmed=true)' });
+        return true;
+      }
+      const exchangeId = String(vault.preferences?.exchangeId || 'bybit').trim();
+      const testnet = vault.preferences?.exchangeTestnet !== false;
+      const maxOrderUsd = Math.max(5, Number(vault.preferences?.exchangeMaxOrderUsd) || 100);
+      const apiKey = String(vault.secrets?.exchangeApiKey || '').trim();
+      const apiSecret = String(vault.secrets?.exchangeApiSecret || '').trim();
+      const passphrase = String(vault.secrets?.exchangePassphrase || '').trim();
+      const orderRes = await placeCappedExchangeOrder(
+        {
+          exchangeId,
+          apiKey,
+          apiSecret,
+          passphrase,
+          testnet,
+          symbol: body.symbol,
+          side: body.side === 'short' ? 'short' : 'long',
+          notionalUsd: Number(body.notionalUsd),
+          maxOrderUsd,
+          referencePrice: Number(body.referencePrice),
+          stopLoss: Number(body.stopLoss) || 0,
+          takeProfit: Number(body.takeProfit) || 0,
+        },
+        (url, opts) => exchangeHttpRequest(url, opts, userProxy)
+      );
+      sendJson(200, orderRes);
+      return true;
+    }
+
+    // AI Trade Post-Mortem Review (diagnoses paper, backtest, or live exchange trades via L3/L2/L1)
     if (parsed.pathname === '/api/quant/review' && req.method === 'POST') {
       const rawBody = await readRequestBody(req);
       const body = JSON.parse(rawBody || '{}');
-      const source = body.source === 'backtest' ? 'backtest' : 'paper';
+      const source =
+        body.source === 'backtest'
+          ? 'backtest'
+          : body.source === 'exchange'
+          ? 'exchange'
+          : 'paper';
       const acct = normalizePaperAccount(vault.preferences?.paperAccount);
 
       const closedTrades =
-        source === 'backtest' && Array.isArray(body.trades)
+        (source === 'backtest' || source === 'exchange') && Array.isArray(body.trades)
           ? body.trades.slice(0, 60).map((t) => ({
-              symbol: body.symbol || 'CRYPTO',
+              symbol: t.symbol || body.symbol || 'CRYPTO',
               side: t.side || 'long',
               entryPrice: Number(t.entryPrice) || 0,
               exitPrice: Number(t.exitPrice) || 0,
               pnl: Number(t.pnl) || 0,
               pnlPct: Number(t.pnlPct) || 0,
-              reason: t.exitReason || 'signal',
+              reason: t.exitReason || t.reason || source,
             }))
           : acct.history
               .filter((h) => h.action === 'close_long' || h.action === 'close_short')

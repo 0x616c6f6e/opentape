@@ -46,11 +46,22 @@ export interface DaemonRuntimeStats {
   lastError: string | null;
 }
 
+export interface PortfolioRiskGuardStatus {
+  allowed: boolean;
+  sizeMultiplier: number;
+  status: 'ok' | 'off' | 'daily_halted' | 'max_positions' | 'cooldown_paused' | 'cooldown_half';
+  reason: string;
+  dailyPnlPct: number;
+  consecutiveLosses: number;
+  openCount: number;
+}
+
 export interface QuantDaemonStateResponse {
   daemon: DaemonRuntimeStats;
   tasks: ServerStrategyTask[];
   events: ServerSignalEvent[];
   paperAccount?: PaperAccountState;
+  riskGuard?: PortfolioRiskGuardStatus;
   priceAlerts?: PriceAlert[];
   serverNewsLastAt?: number;
 }
@@ -128,6 +139,8 @@ export type CryptoAlphaTag =
 export interface CryptoScannerItem {
   symbol: string;
   markPrice: number;
+  indexPrice?: number;
+  basisPct?: number;
   lastPrice: number;
   change24hPct: number;
   fundingRate: number;
@@ -177,16 +190,18 @@ export interface QuantReviewResponse {
 }
 
 export async function requestAITradeReview(params: {
-  source: 'paper' | 'backtest';
+  source: 'paper' | 'backtest' | 'exchange';
   symbol?: string;
   timeframe?: string;
   trades?: Array<{
+    symbol?: string;
     side: string;
     entryPrice: number;
     exitPrice: number;
     pnl: number;
     pnlPct: number;
-    exitReason: string;
+    exitReason?: string;
+    reason?: string;
   }>;
 }): Promise<QuantReviewResponse> {
   const res = await fetch('/api/quant/review', {
@@ -200,4 +215,102 @@ export async function requestAITradeReview(params: {
     throw new Error((data as { error?: string })?.error ?? `AI 复盘失败 (HTTP ${res.status})`);
   }
   return data as QuantReviewResponse;
+}
+
+export interface CryptoMacroOverview {
+  fearGreed: {
+    value: number;
+    classification: string;
+    zhLabel: string;
+    prevValue: number;
+  } | null;
+  regime: {
+    btcChange24h: number;
+    altMedianChange24h: number;
+    btcOiSharePct: number;
+    avgFundingPct: number;
+    label: string;
+    hint: string;
+  };
+  updatedAt: number;
+}
+
+export async function fetchCryptoMacroOverview(): Promise<CryptoMacroOverview> {
+  const res = await fetch('/api/crypto/macro', { credentials: 'same-origin' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `宏观指标获取失败 (HTTP ${res.status})`);
+  }
+  return data as CryptoMacroOverview;
+}
+
+export interface ExchangeAccountSnapshot {
+  exchangeId: string;
+  testnet: boolean;
+  totalEquity: number;
+  availableUsd: number;
+  unrealizedPnl: number;
+  positions: Array<{
+    symbol: string;
+    side: 'long' | 'short';
+    qty: number;
+    entryPrice: number;
+    markPrice: number;
+    unrealizedPnl: number;
+    leverage: number;
+    stopLoss?: number;
+    takeProfit?: number;
+  }>;
+  recentFills: Array<{
+    symbol: string;
+    side: 'long' | 'short';
+    entryPrice: number;
+    exitPrice: number;
+    qty: number;
+    pnl: number;
+    pnlPct: number;
+    timestamp: number;
+    reason: string;
+  }>;
+  syncedAt: number;
+}
+
+export async function fetchExchangeAccount(): Promise<ExchangeAccountSnapshot> {
+  const res = await fetch('/api/exchange/account', { credentials: 'same-origin' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `同步交易所账户失败 (HTTP ${res.status})`);
+  }
+  return data as ExchangeAccountSnapshot;
+}
+
+export async function placeExchangeOrder(params: {
+  symbol: string;
+  side: 'long' | 'short';
+  notionalUsd: number;
+  referencePrice: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  confirmed: boolean;
+}): Promise<{
+  ok: true;
+  exchangeId: string;
+  testnet: boolean;
+  orderId: string;
+  symbol: string;
+  side: string;
+  qty: string;
+  notionalUsd: number;
+}> {
+  const res = await fetch('/api/exchange/order', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `交易所下单失败 (HTTP ${res.status})`);
+  }
+  return data;
 }

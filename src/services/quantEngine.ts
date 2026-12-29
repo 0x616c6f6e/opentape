@@ -804,3 +804,149 @@ export function runBacktest(
     },
   };
 }
+
+export interface StrategyOptimizationCandidate {
+  label: string;
+  patch: Partial<StrategyConfig>;
+  netProfitPct: number;
+  outOfSamplePnlPct: number;
+  winRate: number;
+  profitFactor: number;
+  maxDrawdownPct: number;
+  sharpeRatio: number;
+  totalTrades: number;
+  verdict: WalkForwardSummary['verdict'];
+  verdictLabel: string;
+  compositeScore: number;
+}
+
+/**
+ * Fast client-side Walk-Forward Grid Search optimizer.
+ * Ranks parameter sets by Out-of-Sample performance + Sharpe - Drawdown penalty to prevent overfitting.
+ */
+export function optimizeStrategyParameters(
+  candles: Candle[],
+  baseCfg: StrategyConfig,
+  timeframe: Timeframe,
+  market: MarketType
+): StrategyOptimizationCandidate[] {
+  if (candles.length < 30) return [];
+
+  const grid: Array<{ label: string; patch: Partial<StrategyConfig> }> = [];
+  const trendOpts = [0, 50, 100];
+  const riskOpts: Array<{ label: string; patch: Partial<StrategyConfig> }> = [
+    { label: 'ATR2/4+保本', patch: { useAtrStops: true, atrSlMult: 2, atrTpMult: 4, breakevenAt1R: true } },
+    { label: 'ATR1.5/3.5+追踪2%', patch: { useAtrStops: true, atrSlMult: 1.5, atrTpMult: 3.5, trailingStopPct: 2, breakevenAt1R: true } },
+    { label: '固定3%/6%', patch: { useAtrStops: false, stopLossPct: 3, takeProfitPct: 6, breakevenAt1R: false, trailingStopPct: 0 } },
+  ];
+
+  if (baseCfg.strategyId === 'ma_cross') {
+    const pairs = [
+      [5, 18],
+      [7, 25],
+      [9, 26],
+      [12, 34],
+      [15, 50],
+    ];
+    for (const [fast, slow] of pairs) {
+      for (const tfp of trendOpts) {
+        for (const r of riskOpts) {
+          grid.push({
+            label: `EMA(${fast}/${slow})${tfp ? `·趋势${tfp}` : ''}·${r.label}`,
+            patch: { fastPeriod: fast, slowPeriod: slow, useEma: true, trendFilterPeriod: tfp, ...r.patch },
+          });
+        }
+      }
+    }
+  } else if (baseCfg.strategyId === 'rsi_reversion') {
+    const sets = [
+      [10, 25, 75],
+      [14, 28, 72],
+      [14, 30, 70],
+      [14, 35, 68],
+      [21, 32, 68],
+    ];
+    for (const [p, os, ob] of sets) {
+      for (const tfp of trendOpts) {
+        for (const r of riskOpts) {
+          grid.push({
+            label: `RSI(${p},${os}/${ob})${tfp ? `·趋势${tfp}` : ''}·${r.label}`,
+            patch: { rsiPeriod: p, rsiOversold: os, rsiOverbought: ob, trendFilterPeriod: tfp, ...r.patch },
+          });
+        }
+      }
+    }
+  } else if (baseCfg.strategyId === 'boll_band') {
+    const sets: Array<[number, number, 'reversion' | 'breakout']> = [
+      [20, 2, 'reversion'],
+      [20, 2.5, 'reversion'],
+      [16, 2, 'breakout'],
+      [20, 2, 'breakout'],
+      [25, 2, 'breakout'],
+    ];
+    for (const [p, std, mode] of sets) {
+      for (const tfp of trendOpts) {
+        for (const r of riskOpts) {
+          grid.push({
+            label: `BOLL(${p},${std},${mode === 'breakout' ? '突破' : '回归'})${tfp ? `·趋势${tfp}` : ''}·${r.label}`,
+            patch: { bollPeriod: p, bollStd: std, bollMode: mode, trendFilterPeriod: tfp, ...r.patch },
+          });
+        }
+      }
+    }
+  } else {
+    const sets = [
+      [12, 6],
+      [16, 8],
+      [20, 10],
+      [28, 14],
+      [40, 20],
+    ];
+    for (const [en, ex] of sets) {
+      for (const tfp of trendOpts) {
+        for (const r of riskOpts) {
+          grid.push({
+            label: `海龟(${en}/${ex})${tfp ? `·趋势${tfp}` : ''}·${r.label}`,
+            patch: { donchianEntry: en, donchianExit: ex, trendFilterPeriod: tfp, ...r.patch },
+          });
+        }
+      }
+    }
+  }
+
+  const results: StrategyOptimizationCandidate[] = [];
+  for (const item of grid) {
+    const candidateCfg: StrategyConfig = { ...baseCfg, ...item.patch };
+    const bt = runBacktest(candles, candidateCfg, timeframe, market);
+    if (bt.metrics.totalTrades < 3) continue;
+    const wf = bt.walkForward;
+    const oosPct = wf?.outOfSamplePnlPct ?? 0;
+    const verdict = wf?.verdict ?? 'insufficient';
+    const verdictBonus =
+      verdict === 'robust' ? 25 : verdict === 'caution' ? 5 : verdict === 'overfit' ? -20 : 0;
+    const score =
+      verdictBonus +
+      oosPct * 1.6 +
+      bt.metrics.netProfitPct * 0.6 +
+      Math.max(-3, Math.min(5, bt.metrics.sharpeRatio)) * 4 -
+      bt.metrics.maxDrawdownPct * 0.8;
+
+    results.push({
+      label: item.label,
+      patch: item.patch,
+      netProfitPct: bt.metrics.netProfitPct,
+      outOfSamplePnlPct: oosPct,
+      winRate: bt.metrics.winRate,
+      profitFactor: bt.metrics.profitFactor,
+      maxDrawdownPct: bt.metrics.maxDrawdownPct,
+      sharpeRatio: bt.metrics.sharpeRatio,
+      totalTrades: bt.metrics.totalTrades,
+      verdict,
+      verdictLabel: wf?.label ?? '样本不足',
+      compositeScore: score,
+    });
+  }
+
+  results.sort((a, b) => b.compositeScore - a.compositeScore);
+  return results.slice(0, 6);
+}

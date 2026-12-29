@@ -22,7 +22,10 @@ export type SecretFieldName =
   | 'aiKeyCustom'
   | 'jevApiKey'
   | 'proxyUrl'
-  | 'webhookUrl';
+  | 'webhookUrl'
+  | 'exchangeApiKey'
+  | 'exchangeApiSecret'
+  | 'exchangePassphrase';
 
 export interface UserVaultSecretStatus {
   finnhubKey: SecretFieldStatus;
@@ -35,6 +38,9 @@ export interface UserVaultSecretStatus {
   jevApiKey: SecretFieldStatus;
   proxyUrl: SecretFieldStatus;
   webhookUrl: SecretFieldStatus;
+  exchangeApiKey?: SecretFieldStatus;
+  exchangeApiSecret?: SecretFieldStatus;
+  exchangePassphrase?: SecretFieldStatus;
 }
 
 export interface PublicUserVault {
@@ -64,6 +70,9 @@ export const EMPTY_SECRET_STATUS: UserVaultSecretStatus = {
   jevApiKey: { configured: false, masked: '' },
   proxyUrl: { configured: false, masked: '' },
   webhookUrl: { configured: false, masked: '' },
+  exchangeApiKey: { configured: false, masked: '' },
+  exchangeApiSecret: { configured: false, masked: '' },
+  exchangePassphrase: { configured: false, masked: '' },
 };
 
 export async function fetchAuthStatus(): Promise<AuthStatus> {

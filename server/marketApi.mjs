@@ -33,6 +33,7 @@ import {
   normalizePaperAccount,
 } from './strategyEngine.mjs';
 import {
+  closeExchangePosition,
   fetchExchangeAccountSnapshot,
   placeCappedExchangeOrder,
 } from './exchangeBridge.mjs';
@@ -3433,12 +3434,42 @@ export async function handleApiRequest(req, res) {
           notionalUsd: Number(body.notionalUsd),
           maxOrderUsd,
           referencePrice: Number(body.referencePrice),
+          orderType: body.orderType === 'limit' ? 'limit' : 'market',
+          limitPrice: Number(body.limitPrice) || 0,
+          leverage: Number(body.leverage) || 5,
+          marginMode: body.marginMode === 'cross' ? 'cross' : 'isolated',
           stopLoss: Number(body.stopLoss) || 0,
           takeProfit: Number(body.takeProfit) || 0,
         },
         (url, opts) => exchangeHttpRequest(url, opts, userProxy)
       );
       sendJson(200, orderRes);
+      return true;
+    }
+
+    // Encrypted Exchange Bridge: One-Click Reduce-Only Close Position
+    if (parsed.pathname === '/api/exchange/close' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req);
+      const body = JSON.parse(rawBody || '{}');
+      const exchangeId = String(vault.preferences?.exchangeId || 'bybit').trim();
+      const testnet = vault.preferences?.exchangeTestnet !== false;
+      const apiKey = String(vault.secrets?.exchangeApiKey || '').trim();
+      const apiSecret = String(vault.secrets?.exchangeApiSecret || '').trim();
+      const passphrase = String(vault.secrets?.exchangePassphrase || '').trim();
+      const closeRes = await closeExchangePosition(
+        {
+          exchangeId,
+          apiKey,
+          apiSecret,
+          passphrase,
+          testnet,
+          symbol: body.symbol,
+          side: body.side === 'short' ? 'short' : 'long',
+          qty: Number(body.qty),
+        },
+        (url, opts) => exchangeHttpRequest(url, opts, userProxy)
+      );
+      sendJson(200, closeRes);
       return true;
     }
 

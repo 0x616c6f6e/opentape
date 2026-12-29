@@ -225,6 +225,7 @@ export async function fetchExchangeAccountSnapshot(opts, httpRequestFn) {
           qty: Math.abs(amt),
           entryPrice: parseFloat(p.entryPrice) || 0,
           markPrice: parseFloat(p.markPrice) || 0,
+          liquidationPrice: parseFloat(p.liquidationPrice) || undefined,
           unrealizedPnl: parseFloat(p.unRealizedProfit) || 0,
           leverage: parseFloat(p.leverage) || 1,
         };
@@ -310,6 +311,7 @@ export async function fetchExchangeAccountSnapshot(opts, httpRequestFn) {
         qty: parseFloat(p.size) || 0,
         entryPrice: parseFloat(p.avgPrice) || 0,
         markPrice: parseFloat(p.markPrice) || 0,
+        liquidationPrice: parseFloat(p.liqPrice) || undefined,
         unrealizedPnl: parseFloat(p.unrealisedPnl) || 0,
         leverage: parseFloat(p.leverage) || 1,
         stopLoss: parseFloat(p.stopLoss) || undefined,
@@ -405,6 +407,7 @@ export async function fetchExchangeAccountSnapshot(opts, httpRequestFn) {
           qty: Math.abs(posNum),
           entryPrice: parseFloat(p.avgPx) || 0,
           markPrice: parseFloat(p.markPx) || 0,
+          liquidationPrice: parseFloat(p.liqPx) || undefined,
           unrealizedPnl: parseFloat(p.upl) || 0,
           leverage: parseFloat(p.lever) || 1,
         };
@@ -471,6 +474,7 @@ export async function fetchExchangeAccountSnapshot(opts, httpRequestFn) {
       qty: Math.abs(Number(p.size)),
       entryPrice: parseFloat(p.entry_price) || 0,
       markPrice: parseFloat(p.mark_price) || 0,
+      liquidationPrice: parseFloat(p.liq_price) || undefined,
       unrealizedPnl: parseFloat(p.unrealised_pnl) || 0,
       leverage: parseFloat(p.leverage) || 1,
     }));
@@ -487,6 +491,128 @@ export async function fetchExchangeAccountSnapshot(opts, httpRequestFn) {
   };
 }
 
+export async function setExchangeLeverageAndMargin(opts, httpRequestFn) {
+  const {
+    exchangeId = 'binance',
+    apiKey,
+    apiSecret,
+    passphrase = '',
+    testnet = true,
+    symbol,
+    leverage = 5,
+    marginMode = 'isolated',
+  } = opts;
+  const ex = String(exchangeId).toLowerCase();
+  const inst = normalizePerpSymbol(ex, symbol);
+  const lev = Math.max(1, Math.min(20, Math.round(Number(leverage) || 1)));
+  const isCross = marginMode === 'cross';
+
+  if (ex === 'binance') {
+    await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'binance',
+        apiKey,
+        apiSecret,
+        testnet,
+        method: 'POST',
+        path: '/fapi/v1/marginType',
+        bodyObj: { symbol: inst, marginType: isCross ? 'CROSSED' : 'ISOLATED' },
+      }),
+      httpRequestFn
+    ).catch(() => null); // Binance returns -4046 if already in target marginType
+
+    await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'binance',
+        apiKey,
+        apiSecret,
+        testnet,
+        method: 'POST',
+        path: '/fapi/v1/leverage',
+        bodyObj: { symbol: inst, leverage: lev },
+      }),
+      httpRequestFn
+    ).catch(() => null);
+    return;
+  }
+
+  if (ex === 'bybit') {
+    await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'bybit',
+        apiKey,
+        apiSecret,
+        testnet,
+        method: 'POST',
+        path: '/v5/position/switch-isolated',
+        bodyObj: {
+          category: 'linear',
+          symbol: inst,
+          tradeMode: isCross ? 0 : 1,
+          buyLeverage: String(lev),
+          sellLeverage: String(lev),
+        },
+      }),
+      httpRequestFn
+    ).catch(() => null);
+
+    await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'bybit',
+        apiKey,
+        apiSecret,
+        testnet,
+        method: 'POST',
+        path: '/v5/position/set-leverage',
+        bodyObj: {
+          category: 'linear',
+          symbol: inst,
+          buyLeverage: String(lev),
+          sellLeverage: String(lev),
+        },
+      }),
+      httpRequestFn
+    ).catch(() => null);
+    return;
+  }
+
+  if (ex === 'okx') {
+    await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'okx',
+        apiKey,
+        apiSecret,
+        passphrase,
+        testnet,
+        method: 'POST',
+        path: '/api/v5/account/set-leverage',
+        bodyObj: {
+          instId: inst,
+          lever: String(lev),
+          mgnMode: isCross ? 'cross' : 'isolated',
+        },
+      }),
+      httpRequestFn
+    ).catch(() => null);
+    return;
+  }
+
+  if (ex === 'gate') {
+    await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'gate',
+        apiKey,
+        apiSecret,
+        testnet,
+        method: 'POST',
+        path: `/api/v4/futures/usdt/positions/${encodeURIComponent(inst)}/leverage`,
+        query: isCross ? `leverage=0&cross_leverage_limit=${lev}` : `leverage=${lev}`,
+      }),
+      httpRequestFn
+    ).catch(() => null);
+  }
+}
+
 export async function placeCappedExchangeOrder(opts, httpRequestFn) {
   const {
     exchangeId = 'bybit',
@@ -499,6 +625,10 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
     notionalUsd,
     maxOrderUsd = 100,
     referencePrice,
+    orderType = 'market',
+    limitPrice = 0,
+    leverage = 5,
+    marginMode = 'isolated',
     stopLoss,
     takeProfit,
   } = opts;
@@ -510,20 +640,45 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
   const cap = Math.max(5, Number(maxOrderUsd) || 100);
   if (usd <= 0) throw new Error('下单金额必须大于 0');
   if (usd > cap) {
-    throw new Error(`下单金额 $${usd} 超过单笔风控上限 $${cap}，已被服务端强制拦截`);
+    throw new Error(`合约名义价值 $${usd} 超过单笔风控上限 $${cap}，已被服务端强制拦截`);
   }
-  if (!Number.isFinite(referencePrice) || referencePrice <= 0) {
-    throw new Error('缺少有效参考价格，无法换算下单数量');
+  const isLimit = orderType === 'limit';
+  const execRefPx = isLimit && Number(limitPrice) > 0 ? Number(limitPrice) : Number(referencePrice);
+  if (!Number.isFinite(execRefPx) || execRefPx <= 0) {
+    throw new Error(isLimit ? '请输入有效的限价委托价格' : '缺少有效参考价格，无法换算下单数量');
   }
 
   const ex = String(exchangeId).toLowerCase();
   const inst = normalizePerpSymbol(ex, symbol);
-  const rawQty = usd / referencePrice;
+  const lev = Math.max(1, Math.min(20, Math.round(Number(leverage) || 1)));
+  const rawQty = usd / execRefPx;
   const qtyStr = rawQty >= 10 ? rawQty.toFixed(1) : rawQty >= 1 ? rawQty.toFixed(2) : rawQty.toFixed(4);
+  const limitPxStr = execRefPx >= 100 ? execRefPx.toFixed(2) : execRefPx >= 1 ? execRefPx.toFixed(4) : execRefPx.toFixed(6);
+
+  // Best-effort sync of leverage & margin mode before placing contract order
+  await setExchangeLeverageAndMargin(
+    { exchangeId: ex, apiKey, apiSecret, passphrase, testnet, symbol: inst, leverage: lev, marginMode },
+    httpRequestFn
+  );
 
   if (ex === 'binance') {
     const orderSide = side === 'short' ? 'SELL' : 'BUY';
     const closeSide = side === 'short' ? 'BUY' : 'SELL';
+    const orderBody = isLimit
+      ? {
+          symbol: inst,
+          side: orderSide,
+          type: 'LIMIT',
+          timeInForce: 'GTC',
+          price: limitPxStr,
+          quantity: qtyStr,
+        }
+      : {
+          symbol: inst,
+          side: orderSide,
+          type: 'MARKET',
+          quantity: qtyStr,
+        };
     const resp = await sendSignedExchangeRequest(
       buildExchangeSignedRequest({
         exchangeId: 'binance',
@@ -532,12 +687,7 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
         testnet,
         method: 'POST',
         path: '/fapi/v1/order',
-        bodyObj: {
-          symbol: inst,
-          side: orderSide,
-          type: 'MARKET',
-          quantity: qtyStr,
-        },
+        bodyObj: orderBody,
       }),
       httpRequestFn
     );
@@ -599,6 +749,9 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
       orderId: String(resp?.orderId || ''),
       symbol: inst,
       side,
+      orderType: isLimit ? 'limit' : 'market',
+      leverage: lev,
+      marginMode,
       qty: qtyStr,
       notionalUsd: usd,
       ...(warnings.length > 0 ? { warning: warnings.join(' | ') } : {}),
@@ -610,8 +763,9 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
       category: 'linear',
       symbol: inst,
       side: side === 'short' ? 'Sell' : 'Buy',
-      orderType: 'Market',
+      orderType: isLimit ? 'Limit' : 'Market',
       qty: qtyStr,
+      ...(isLimit ? { price: limitPxStr, timeInForce: 'GTC' } : {}),
       ...(stopLoss > 0 ? { stopLoss: String(Number(stopLoss.toFixed(4))) } : {}),
       ...(takeProfit > 0 ? { takeProfit: String(Number(takeProfit.toFixed(4))) } : {}),
     };
@@ -635,6 +789,9 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
       orderId: resp?.result?.orderId || '',
       symbol: inst,
       side,
+      orderType: isLimit ? 'limit' : 'market',
+      leverage: lev,
+      marginMode,
       qty: qtyStr,
       notionalUsd: usd,
     };
@@ -644,9 +801,10 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
     if (!passphrase) throw new Error('OKX 下单需要 Passphrase');
     const body = {
       instId: inst,
-      tdMode: 'isolated',
+      tdMode: marginMode === 'cross' ? 'cross' : 'isolated',
       side: side === 'short' ? 'sell' : 'buy',
-      ordType: 'market',
+      ordType: isLimit ? 'limit' : 'market',
+      ...(isLimit ? { px: limitPxStr } : {}),
       sz: String(Math.max(1, Math.round(rawQty))),
     };
     const resp = await sendSignedExchangeRequest(
@@ -672,6 +830,9 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
       orderId: resp?.data?.[0]?.ordId || '',
       symbol: inst,
       side,
+      orderType: isLimit ? 'limit' : 'market',
+      leverage: lev,
+      marginMode,
       qty: body.sz,
       notionalUsd: usd,
     };
@@ -682,8 +843,8 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
   const body = {
     contract: inst,
     size: side === 'short' ? -contracts : contracts,
-    price: '0',
-    tif: 'ioc',
+    price: isLimit ? limitPxStr : '0',
+    tif: isLimit ? 'gtc' : 'ioc',
   };
   const resp = await sendSignedExchangeRequest(
     buildExchangeSignedRequest({
@@ -704,7 +865,120 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
     orderId: String(resp?.id || ''),
     symbol: inst,
     side,
+    orderType: isLimit ? 'limit' : 'market',
+    leverage: lev,
+    marginMode,
     qty: String(contracts),
     notionalUsd: usd,
   };
+}
+
+export async function closeExchangePosition(opts, httpRequestFn) {
+  const {
+    exchangeId = 'binance',
+    apiKey,
+    apiSecret,
+    passphrase = '',
+    testnet = true,
+    symbol,
+    side,
+    qty,
+  } = opts;
+  if (!apiKey || !apiSecret) {
+    throw new Error('请先加密保存交易所 API Key 与 Secret');
+  }
+  const ex = String(exchangeId).toLowerCase();
+  const inst = normalizePerpSymbol(ex, symbol);
+  const absQty = Math.abs(Number(qty) || 0);
+  if (absQty <= 0) throw new Error('平仓数量无效');
+
+  if (ex === 'binance') {
+    const resp = await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'binance',
+        apiKey,
+        apiSecret,
+        testnet,
+        method: 'POST',
+        path: '/fapi/v1/order',
+        bodyObj: {
+          symbol: inst,
+          side: side === 'short' ? 'BUY' : 'SELL',
+          type: 'MARKET',
+          quantity: String(absQty),
+          reduceOnly: 'true',
+        },
+      }),
+      httpRequestFn
+    );
+    return { ok: true, exchangeId: 'binance', orderId: String(resp?.orderId || ''), symbol: inst };
+  }
+
+  if (ex === 'bybit') {
+    const resp = await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'bybit',
+        apiKey,
+        apiSecret,
+        testnet,
+        method: 'POST',
+        path: '/v5/order/create',
+        bodyObj: {
+          category: 'linear',
+          symbol: inst,
+          side: side === 'short' ? 'Buy' : 'Sell',
+          orderType: 'Market',
+          qty: String(absQty),
+          reduceOnly: true,
+        },
+      }),
+      httpRequestFn
+    );
+    if (resp.retCode !== 0) throw new Error(resp.retMsg || 'Bybit 平仓失败');
+    return { ok: true, exchangeId: 'bybit', orderId: resp?.result?.orderId || '', symbol: inst };
+  }
+
+  if (ex === 'okx') {
+    if (!passphrase) throw new Error('OKX 平仓需要 Passphrase');
+    const resp = await sendSignedExchangeRequest(
+      buildExchangeSignedRequest({
+        exchangeId: 'okx',
+        apiKey,
+        apiSecret,
+        passphrase,
+        testnet,
+        method: 'POST',
+        path: '/api/v5/trade/close-position',
+        bodyObj: {
+          instId: inst,
+          mgnMode: 'isolated',
+          autoCxl: true,
+        },
+      }),
+      httpRequestFn
+    );
+    if (resp.code !== '0') throw new Error(resp.msg || 'OKX 平仓失败');
+    return { ok: true, exchangeId: 'okx', orderId: 'closed', symbol: inst };
+  }
+
+  // Gate.io USDT Futures reduce-only close
+  const resp = await sendSignedExchangeRequest(
+    buildExchangeSignedRequest({
+      exchangeId: 'gate',
+      apiKey,
+      apiSecret,
+      testnet,
+      method: 'POST',
+      path: '/api/v4/futures/usdt/orders',
+      bodyObj: {
+        contract: inst,
+        size: 0,
+        close: true,
+        price: '0',
+        tif: 'ioc',
+      },
+    }),
+    httpRequestFn
+  );
+  return { ok: true, exchangeId: 'gate', orderId: String(resp?.id || ''), symbol: inst };
 }

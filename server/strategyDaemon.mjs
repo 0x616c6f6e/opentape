@@ -269,7 +269,7 @@ async function evaluateSingleTaskForVault(vault, task, { forceRun = false } = {}
 async function checkOpenPaperPositionsSLTPForVault(vault) {
   const acct = normalizePaperAccount(vault.preferences?.paperAccount);
   const guarded = acct.positions.filter(
-    (p) => p.stopLoss || p.takeProfit || p.trailingStopPct || p.breakevenAt1R
+    (p) => p.stopLoss || p.takeProfit || p.trailingStopPct || p.breakevenAt1R || p.liquidationPrice
   );
   if (guarded.length === 0) return false;
 
@@ -355,16 +355,20 @@ async function checkOpenPaperPositionsSLTPForVault(vault) {
       }
     }
 
-    // 2. Check SL/TP trigger
+    // 2. Check Liquidation & SL/TP trigger
     let triggerReason = '';
     if (livePos.side === 'long') {
-      if (livePos.stopLoss && px <= livePos.stopLoss) {
+      if (livePos.liquidationPrice && px <= livePos.liquidationPrice) {
+        triggerReason = `7×24 合约触发强平 (${livePos.leverage || 1}x)`;
+      } else if (livePos.stopLoss && px <= livePos.stopLoss) {
         triggerReason = livePos.breakevenMoved ? '7×24 触发追踪/保本止盈' : '7×24 触发硬止损';
       } else if (livePos.takeProfit && px >= livePos.takeProfit) {
         triggerReason = '7×24 触发目标止盈';
       }
     } else {
-      if (livePos.stopLoss && px >= livePos.stopLoss) {
+      if (livePos.liquidationPrice && px >= livePos.liquidationPrice) {
+        triggerReason = `7×24 合约空单触发强平 (${livePos.leverage || 1}x)`;
+      } else if (livePos.stopLoss && px >= livePos.stopLoss) {
         triggerReason = livePos.breakevenMoved ? '7×24 触发空单追踪/保本' : '7×24 触发空单止损';
       } else if (livePos.takeProfit && px <= livePos.takeProfit) {
         triggerReason = '7×24 触发空单止盈';

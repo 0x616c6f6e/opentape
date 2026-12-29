@@ -50,6 +50,7 @@ import {
   StrategyOptimizationCandidate,
 } from '../services/quantEngine';
 import {
+  closeExchangePositionOrder,
   CryptoAlphaTag,
   CryptoMacroOverview,
   CryptoScannerItem,
@@ -106,6 +107,7 @@ interface QuantLabDrawerProps {
     notionalUsd: number;
     stopLossPct: number;
     takeProfitPct: number;
+    leverage?: number;
   }) => void;
   onClosePaperPosition: (posId: string, reason?: string) => void;
   onResetPaperAccount: () => void;
@@ -198,6 +200,7 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   const [deployAiConfirm, setDeployAiConfirm] = useState<boolean>(false);
   const [orderSide, setOrderSide] = useState<'long' | 'short'>('long');
   const [orderUsd, setOrderUsd] = useState<string>('10000');
+  const [orderLeverage, setOrderLeverage] = useState<number>(1);
   const [orderSlPct, setOrderSlPct] = useState<string>('3');
   const [orderTpPct, setOrderTpPct] = useState<string>('6');
 
@@ -223,11 +226,16 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
   const [exNotice, setExNotice] = useState<string | null>(null);
   const [exSnapshot, setExSnapshot] = useState<ExchangeAccountSnapshot | null>(null);
   const [exOrderSide, setExOrderSide] = useState<'long' | 'short'>('long');
+  const [exOrderType, setExOrderType] = useState<'market' | 'limit'>('market');
+  const [exLimitPrice, setExLimitPrice] = useState('');
+  const [exLeverage, setExLeverage] = useState<number>(5);
+  const [exMarginMode, setExMarginMode] = useState<'isolated' | 'cross'>('isolated');
   const [exOrderUsd, setExOrderUsd] = useState('50');
   const [exOrderSlPct, setExOrderSlPct] = useState('2.5');
   const [exOrderTpPct, setExOrderTpPct] = useState('5');
   const [exOrderConfirm, setExOrderConfirm] = useState(false);
   const [exOrdering, setExOrdering] = useState(false);
+  const [exClosingSym, setExClosingSym] = useState<string | null>(null);
 
   // AI Trade Post-Mortem Review state
   const [reviewLoading, setReviewLoading] = useState<boolean>(false);
@@ -401,19 +409,42 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
         side: exOrderSide,
         notionalUsd: usd,
         referencePrice: currentPrice,
+        orderType: exOrderType,
+        limitPrice: exOrderType === 'limit' ? parseFloat(exLimitPrice) || 0 : 0,
+        leverage: exLeverage,
+        marginMode: exMarginMode,
         stopLoss,
         takeProfit,
         confirmed: true,
       });
       setExOrderConfirm(false);
       setExNotice(
-        `✓ 已下单 ${res.symbol} ${res.side.toUpperCase()} qty=${res.qty} ($${res.notionalUsd}) · 单号 ${res.orderId}`
+        `✓ 已下单 ${res.symbol} ${res.side.toUpperCase()} ${res.leverage ?? exLeverage}x (${
+          res.orderType === 'limit' ? '限价' : '市价'
+        }) qty=${res.qty} ($${res.notionalUsd}) · 单号 ${res.orderId}${
+          res.warning ? ` · ${res.warning}` : ''
+        }`
       );
       void handleSyncExchange();
     } catch (err) {
       setExError(err instanceof Error ? err.message : '下单失败');
     } finally {
       setExOrdering(false);
+    }
+  };
+
+  const handleCloseExchangePos = async (sym: string, side: 'long' | 'short', qty: number) => {
+    setExClosingSym(sym);
+    setExError(null);
+    setExNotice(null);
+    try {
+      const res = await closeExchangePositionOrder({ symbol: sym, side, qty });
+      setExNotice(`✓ 已市价平仓 ${res.symbol} (单号 ${res.orderId})`);
+      void handleSyncExchange();
+    } catch (err) {
+      setExError(err instanceof Error ? err.message : '平仓失败');
+    } finally {
+      setExClosingSym(null);
     }
   };
 
@@ -470,8 +501,9 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
           ? (livePx - pos.entryPrice) * pos.qty
           : (pos.entryPrice - livePx) * pos.qty;
       const costBasis = pos.entryPrice * pos.qty;
-      const pnlPct = costBasis > 0 ? (pnl / costBasis) * 100 : 0;
-      marginAndValue += costBasis + pnl;
+      const marginBase = pos.marginUsed && pos.marginUsed > 0 ? pos.marginUsed : costBasis;
+      const pnlPct = marginBase > 0 ? (pnl / marginBase) * 100 : 0;
+      marginAndValue += Math.max(0, marginBase + pnl);
       unrealizedPnl += pnl;
       return { pos, livePx, pnl, pnlPct };
     });
@@ -564,6 +596,7 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
     onPaperOrder({
       side: orderSide,
       notionalUsd: usd,
+      leverage: orderLeverage,
       stopLossPct: Math.max(0, parseFloat(orderSlPct) || 0),
       takeProfitPct: Math.max(0, parseFloat(orderTpPct) || 0),
     });
@@ -1453,7 +1486,22 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 5 }}>
+              <label className="tv-qparam" style={{ justifyContent: 'space-between' }} title="1x 为现货，2x~20x 为合约杠杆">
+                <span>杠杆</span>
+                <select
+                  className="tv-slot-provider-select"
+                  style={{ height: 22, fontSize: 11 }}
+                  value={orderLeverage}
+                  onChange={(e) => setOrderLeverage(Number(e.target.value) || 1)}
+                >
+                  {[1, 2, 3, 5, 10, 20].map((lv) => (
+                    <option key={lv} value={lv}>
+                      {lv}x
+                    </option>
+                  ))}
+                </select>
+              </label>
               <label className="tv-qparam" style={{ justifyContent: 'space-between' }}>
                 <span>止损%</span>
                 <input
@@ -1484,7 +1532,8 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
             >
               <TrendingUp size={13} />
               <span>
-                市价{orderSide === 'long' ? '买入做多' : '卖出做空'} {info.displayCode}
+                市价{orderSide === 'long' ? '开多' : '开空'} {info.displayCode}
+                {orderLeverage > 1 ? ` (${orderLeverage}x合约)` : ''}
               </span>
             </button>
 
@@ -1654,6 +1703,7 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                                 }`}
                               >
                                 {pos.side === 'long' ? '多' : '空'}
+                                {pos.leverage && pos.leverage > 1 ? `·${pos.leverage}x` : ''}
                                 {pos.source === 'strategy' ? '·策' : ''}
                               </span>
                             </td>
@@ -2789,10 +2839,42 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               </div>
             </div>
 
-            {/* Capped Manual Confirmed Order Ticket */}
+            {/* Capped Manual Confirmed Futures Order Ticket */}
             <div style={{ borderTop: '1px dashed var(--border)', paddingTop: 6, display: 'flex', flexDirection: 'column', gap: 5 }}>
               <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-bright)' }}>
-                限额一键下单 · {info.displayCode} (上限 ${settings.exchangeMaxOrderUsd ?? 100})
+                永续合约下单 · {info.displayCode} (名义上限 ${settings.exchangeMaxOrderUsd ?? 100})
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4 }}>
+                <select
+                  className="tv-slot-provider-select"
+                  style={{ height: 24, fontSize: 11 }}
+                  value={exMarginMode}
+                  onChange={(e) => setExMarginMode(e.target.value as 'isolated' | 'cross')}
+                >
+                  <option value="isolated">逐仓 Isolated</option>
+                  <option value="cross">全仓 Cross</option>
+                </select>
+                <select
+                  className="tv-slot-provider-select"
+                  style={{ height: 24, fontSize: 11 }}
+                  value={exLeverage}
+                  onChange={(e) => setExLeverage(Number(e.target.value) || 5)}
+                >
+                  {[1, 2, 3, 5, 10, 20].map((lv) => (
+                    <option key={lv} value={lv}>
+                      {lv}x 杠杆
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="tv-slot-provider-select"
+                  style={{ height: 24, fontSize: 11 }}
+                  value={exOrderType}
+                  onChange={(e) => setExOrderType(e.target.value as 'market' | 'limit')}
+                >
+                  <option value="market">市价单</option>
+                  <option value="limit">限价单</option>
+                </select>
               </div>
               <div className="tv-seg-group" style={{ width: '100%' }}>
                 <button
@@ -2800,19 +2882,30 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                   style={{ flex: 1 }}
                   onClick={() => setExOrderSide('long')}
                 >
-                  市价做多
+                  开多 (Long)
                 </button>
                 <button
                   className={`tv-seg-btn ${exOrderSide === 'short' ? 'active' : ''}`}
                   style={{ flex: 1 }}
                   onClick={() => setExOrderSide('short')}
                 >
-                  市价做空
+                  开空 (Short)
                 </button>
               </div>
+              {exOrderType === 'limit' && (
+                <input
+                  className="tv-input"
+                  style={{ height: 24, fontSize: 11.5 }}
+                  type="number"
+                  step="any"
+                  value={exLimitPrice}
+                  onChange={(e) => setExLimitPrice(e.target.value)}
+                  placeholder={`限价委托价格（当前约 ${currentPrice.toPrecision(5)}）`}
+                />
+              )}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4 }}>
-                <label className="tv-qparam">
-                  <span>金额$</span>
+                <label className="tv-qparam" title="合约名义价值（保证金 = 名义价值 / 杠杆）">
+                  <span>名义$</span>
                   <input
                     type="number"
                     min={5}
@@ -2847,7 +2940,7 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                   checked={exOrderConfirm}
                   onChange={(e) => setExOrderConfirm(e.target.checked)}
                 />
-                <span>我已人工核对价格与风险，确认发单</span>
+                <span>我已人工核对价格、{exLeverage}x 杠杆与风险，确认发单</span>
               </label>
               <button
                 className={`tv-btn ${exOrderSide === 'long' ? 'tv-paper-exec-buy' : 'tv-paper-exec-sell'}`}
@@ -2857,7 +2950,7 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               >
                 {exOrdering
                   ? '发单中...'
-                  : `确认${exOrderSide === 'long' ? '做多' : '做空'} $${exOrderUsd}`}
+                  : `确认 ${exLeverage}x ${exOrderSide === 'long' ? '开多' : '开空'} $${exOrderUsd}`}
               </button>
             </div>
           </div>
@@ -2975,7 +3068,9 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                       <th>方向 / 杠杆</th>
                       <th>数量</th>
                       <th>开仓 / 标记价</th>
+                      <th>强平价</th>
                       <th style={{ textAlign: 'right' }}>未实现盈亏</th>
+                      <th style={{ textAlign: 'right' }}>操作</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2996,11 +3091,23 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                         <td>
                           {p.entryPrice} / {p.markPrice}
                         </td>
+                        <td className="text-down" style={{ fontSize: 11 }}>
+                          {p.liquidationPrice && p.liquidationPrice > 0 ? p.liquidationPrice : '-'}
+                        </td>
                         <td
                           style={{ textAlign: 'right', fontWeight: 700 }}
                           className={p.unrealizedPnl >= 0 ? 'text-up' : 'text-down'}
                         >
                           {fmtUsd(p.unrealizedPnl)}
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <button
+                            className="tv-preset-chip"
+                            disabled={exClosingSym === p.symbol}
+                            onClick={() => void handleCloseExchangePos(p.symbol, p.side, p.qty)}
+                          >
+                            {exClosingSym === p.symbol ? '平仓中...' : '市价平仓'}
+                          </button>
                         </td>
                       </tr>
                     ))}

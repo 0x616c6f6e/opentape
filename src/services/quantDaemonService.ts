@@ -256,6 +256,7 @@ export interface ExchangeAccountSnapshot {
     qty: number;
     entryPrice: number;
     markPrice: number;
+    liquidationPrice?: number;
     unrealizedPnl: number;
     leverage: number;
     stopLoss?: number;
@@ -289,6 +290,10 @@ export async function placeExchangeOrder(params: {
   side: 'long' | 'short';
   notionalUsd: number;
   referencePrice: number;
+  orderType?: 'market' | 'limit';
+  limitPrice?: number;
+  leverage?: number;
+  marginMode?: 'isolated' | 'cross';
   stopLoss?: number;
   takeProfit?: number;
   confirmed: boolean;
@@ -299,8 +304,12 @@ export async function placeExchangeOrder(params: {
   orderId: string;
   symbol: string;
   side: string;
+  orderType?: string;
+  leverage?: number;
+  marginMode?: string;
   qty: string;
   notionalUsd: number;
+  warning?: string;
 }> {
   const res = await fetch('/api/exchange/order', {
     method: 'POST',
@@ -311,6 +320,24 @@ export async function placeExchangeOrder(params: {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error((data as { error?: string })?.error ?? `交易所下单失败 (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function closeExchangePositionOrder(params: {
+  symbol: string;
+  side: 'long' | 'short';
+  qty: number;
+}): Promise<{ ok: true; exchangeId: string; orderId: string; symbol: string }> {
+  const res = await fetch('/api/exchange/close', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string })?.error ?? `合约平仓失败 (HTTP ${res.status})`);
   }
   return data;
 }

@@ -181,6 +181,9 @@ export interface PaperPosition {
   side: 'long' | 'short';
   qty: number;
   entryPrice: number;
+  leverage?: number; // 1 = spot, >1 = leveraged contract
+  marginUsed?: number; // initial margin locked (notional / leverage)
+  liquidationPrice?: number;
   stopLoss?: number;
   takeProfit?: number;
   initialRisk?: number;

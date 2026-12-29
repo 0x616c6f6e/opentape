@@ -1573,6 +1573,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
       notionalUsd: number;
       stopLossPct: number;
       takeProfitPct: number;
+      leverage?: number;
       source?: 'manual' | 'strategy';
       reason?: string;
     }) => {
@@ -1582,14 +1583,22 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         return;
       }
       const feeRate = Math.max(0, strategyConfig.feeBps) / 10000;
-      const budget = Math.min(params.notionalUsd, paperAccount.cash);
-      if (budget < 10) {
+      const lev = Math.max(1, Math.min(20, Math.round(params.leverage || 1)));
+      const marginBudget = Math.min(params.notionalUsd, paperAccount.cash);
+      if (marginBudget < 10) {
         showQuickToast('模拟盘可用现金不足', undefined, 'alert');
         return;
       }
-      const notional = budget / (1 + feeRate);
+      const notional = (marginBudget * lev) / (1 + feeRate * lev);
+      const marginUsed = notional / lev;
       const fee = notional * feeRate;
       const qty = notional / px;
+      const liquidationPrice =
+        lev > 1
+          ? params.side === 'long'
+            ? px * (1 - 0.9 / lev)
+            : px * (1 + 0.9 / lev)
+          : undefined;
       const stopLoss =
         params.stopLossPct > 0
           ? params.side === 'long'
@@ -1610,6 +1619,9 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         side: params.side,
         qty,
         entryPrice: px,
+        leverage: lev,
+        marginUsed,
+        liquidationPrice,
         stopLoss,
         takeProfit,
         openedAt: Date.now(),
@@ -1625,13 +1637,19 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         qty,
         notional,
         fee,
-        reason: params.reason ?? (params.source === 'strategy' ? '策略自动开仓' : '手动市价开仓'),
+        reason:
+          params.reason ??
+          (params.source === 'strategy'
+            ? '策略自动开仓'
+            : lev > 1
+            ? `手动 ${lev}x 合约开仓`
+            : '手动市价开仓'),
         timestamp: Date.now(),
       };
 
       const nextAccount: PaperAccountState = {
         ...paperAccount,
-        cash: paperAccount.cash - (notional + fee),
+        cash: paperAccount.cash - (marginUsed + fee),
         totalFees: paperAccount.totalFees + fee,
         positions: [pos, ...paperAccount.positions],
         history: [openRecord, ...paperAccount.history].slice(0, 150),
@@ -1640,8 +1658,8 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
       handleUpdateSettings({ paperAccount: nextAccount });
       const info = getSymbolInfo(symbol, market);
       showQuickToast(
-        `模拟盘已${params.side === 'long' ? '买入做多' : '卖出做空'} ${info.displayCode}`,
-        `成交价 ${formatPrice(px, info.pricePrecision)} · 金额 $${notional.toFixed(0)}`
+        `模拟盘已${params.side === 'long' ? '开多' : '开空'} ${info.displayCode}${lev > 1 ? ` (${lev}x)` : ''}`,
+        `成交价 ${formatPrice(px, info.pricePrecision)} · 保证金 $${marginUsed.toFixed(0)} · 名义 $${notional.toFixed(0)}`
       );
     },
     [
@@ -1664,14 +1682,15 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
         (target.symbol === symbol && activeLivePrice > 0 ? activeLivePrice : target.entryPrice);
       const feeRate = Math.max(0, strategyConfig.feeBps) / 10000;
       const costBasis = target.entryPrice * target.qty;
+      const marginUsed = target.marginUsed && target.marginUsed > 0 ? target.marginUsed : costBasis;
       const exitNotional = livePx * target.qty;
       const fee = exitNotional * feeRate;
       const grossPnl =
         target.side === 'long'
           ? (livePx - target.entryPrice) * target.qty
           : (target.entryPrice - livePx) * target.qty;
-      const netPnl = grossPnl - fee;
-      const pnlPct = costBasis > 0 ? (netPnl / costBasis) * 100 : 0;
+      const netPnl = Math.max(-marginUsed, grossPnl - fee);
+      const pnlPct = marginUsed > 0 ? (netPnl / marginUsed) * 100 : 0;
 
       const closeRecord: PaperTradeRecord = {
         id: `ph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1690,7 +1709,7 @@ function TradingTerminal({ user, onLogout }: TradingTerminalProps) {
 
       const nextAccount: PaperAccountState = {
         ...paperAccount,
-        cash: paperAccount.cash + costBasis + grossPnl - fee,
+        cash: paperAccount.cash + Math.max(0, marginUsed + grossPnl - fee),
         realizedPnl: paperAccount.realizedPnl + netPnl,
         totalFees: paperAccount.totalFees + fee,
         positions: paperAccount.positions.filter((p) => p.id !== posId),

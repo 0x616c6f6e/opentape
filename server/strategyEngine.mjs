@@ -460,14 +460,15 @@ export function closePaperPositionOnAccount(account, posId, livePrice, feeBps = 
   }
   const feeRate = Math.max(0, Number(feeBps) || 10) / 10000;
   const costBasis = target.entryPrice * target.qty;
+  const marginUsed = Number(target.marginUsed) > 0 ? Number(target.marginUsed) : costBasis;
   const exitNotional = livePrice * target.qty;
   const fee = exitNotional * feeRate;
   const grossPnl =
     target.side === 'long'
       ? (livePrice - target.entryPrice) * target.qty
       : (target.entryPrice - livePrice) * target.qty;
-  const netPnl = grossPnl - fee;
-  const pnlPct = costBasis > 0 ? (netPnl / costBasis) * 100 : 0;
+  const netPnl = Math.max(-marginUsed, grossPnl - fee);
+  const pnlPct = marginUsed > 0 ? (netPnl / marginUsed) * 100 : 0;
 
   const rec = {
     id: `ph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -486,7 +487,7 @@ export function closePaperPositionOnAccount(account, posId, livePrice, feeBps = 
 
   const nextAccount = {
     ...acct,
-    cash: acct.cash + costBasis + grossPnl - fee,
+    cash: acct.cash + Math.max(0, marginUsed + grossPnl - fee),
     realizedPnl: acct.realizedPnl + netPnl,
     totalFees: acct.totalFees + fee,
     positions: acct.positions.filter((p) => p.id !== posId),

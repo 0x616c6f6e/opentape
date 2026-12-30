@@ -383,6 +383,107 @@ export function evaluateStrategyOnCandles(candles, cfg) {
     });
   }
 
+  if (strategyId === 'trend_pullback') {
+    const fastP = Math.max(5, Math.round(Number(cfg.pullbackFast) || 20));
+    const slowP = Math.max(fastP + 5, Math.round(Number(cfg.pullbackSlow) || 60));
+    const fastMap = calcEMA(evalCandles, fastP);
+    const slowMap = calcEMA(evalCandles, slowP);
+    const fCur = fastMap.get(cur.time);
+    const sCur = slowMap.get(cur.time);
+    if (fCur === undefined || sCur === undefined) {
+      return finalize({
+        signal: 'hold',
+        barTime: cur.time,
+        closePrice: cur.close,
+        reason: `顺势回踩(${fastP}/${slowP}) 数据不足`,
+        indicatorsText: '',
+      });
+    }
+    const indicatorsText = `EMA${fastP}=${fCur.toFixed(4)}, EMA${slowP}=${sCur.toFixed(4)}`;
+    if (fCur > sCur && cur.close > sCur && cur.low <= fCur * 1.003 && cur.close > fCur && cur.close > cur.open) {
+      return finalize({
+        signal: 'buy',
+        barTime: cur.time,
+        closePrice: cur.close,
+        reason: `多头趋势回踩 EMA${fastP} 收阳（顺势低吸做多）`,
+        indicatorsText,
+      });
+    }
+    if (fCur < sCur && cur.close < sCur && cur.high >= fCur * 0.997 && cur.close < fCur && cur.close < cur.open) {
+      return finalize({
+        signal: 'sell',
+        barTime: cur.time,
+        closePrice: cur.close,
+        reason: `空头趋势反弹触 EMA${fastP} 收阴（顺势做空/平多）`,
+        indicatorsText,
+      });
+    }
+    return finalize({
+      signal: 'hold',
+      barTime: cur.time,
+      closePrice: cur.close,
+      reason: `观望 · 等待${fCur > sCur ? '多头回踩' : '空头反弹至'} EMA${fastP}`,
+      indicatorsText,
+    });
+  }
+
+  if (strategyId === 'vol_squeeze') {
+    const p = Math.max(10, Math.round(Number(cfg.squeezePeriod) || 20));
+    const bbMult = Math.max(1, Number(cfg.squeezeBbMult) || 2);
+    const kcMult = Math.max(0.5, Number(cfg.squeezeKcMult) || 1.5);
+    const boll = calcBoll(evalCandles, p, bbMult);
+    const emaMap = calcEMA(evalCandles, p);
+    const atrSqueeze = calcATR(evalCandles, p);
+    if (evalCandles.length <= p + 2) {
+      return finalize({
+        signal: 'hold',
+        barTime: cur.time,
+        closePrice: cur.close,
+        reason: `压缩爆发(${p}) 数据不足`,
+        indicatorsText: '',
+      });
+    }
+    const isSq = (t) => {
+      const bbU = boll.upper.get(t);
+      const bbL = boll.lower.get(t);
+      const em = emaMap.get(t);
+      const at = atrSqueeze.get(t);
+      if (bbU === undefined || bbL === undefined || em === undefined || at === undefined) return false;
+      return bbU < em + kcMult * at && bbL > em - kcMult * at;
+    };
+    const prevSq = isSq(prev.time);
+    const curSq = isSq(cur.time);
+    const midCur = boll.middle.get(cur.time);
+    const indicatorsText = `Squeeze=${curSq ? '蓄力中' : prevSq ? '刚释放' : '常态'}, Mid=${(midCur || 0).toFixed(4)}`;
+    if (prevSq && !curSq && midCur !== undefined) {
+      if (cur.close > midCur && cur.close > prev.close) {
+        return finalize({
+          signal: 'buy',
+          barTime: cur.time,
+          closePrice: cur.close,
+          reason: `波动率压缩释放，向上突破中轨做多`,
+          indicatorsText,
+        });
+      }
+      if (cur.close < midCur && cur.close < prev.close) {
+        return finalize({
+          signal: 'sell',
+          barTime: cur.time,
+          closePrice: cur.close,
+          reason: `波动率压缩释放，向下跌破中轨做空/离场`,
+          indicatorsText,
+        });
+      }
+    }
+    return finalize({
+      signal: 'hold',
+      barTime: cur.time,
+      closePrice: cur.close,
+      reason: curSq ? '波动率极度压缩蓄力中，等待突破方向' : '观望 · 非压缩爆发窗口',
+      indicatorsText,
+    });
+  }
+
   // Donchian Channel Breakout
   const entryN = Math.max(3, Math.round(Number(cfg.donchianEntry) || 20));
   const exitN = Math.max(2, Math.round(Number(cfg.donchianExit) || 10));

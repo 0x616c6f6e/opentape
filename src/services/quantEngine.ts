@@ -1,7 +1,13 @@
 import { Candle, MarketType, Timeframe } from '../types/market';
 import { calculateBollingerBands, calculateEMA, calculateSMA } from './indicators';
 
-export type StrategyId = 'ma_cross' | 'rsi_reversion' | 'boll_band' | 'donchian';
+export type StrategyId =
+  | 'ma_cross'
+  | 'rsi_reversion'
+  | 'boll_band'
+  | 'donchian'
+  | 'trend_pullback'
+  | 'vol_squeeze';
 
 export interface StrategyConfig {
   strategyId: StrategyId;
@@ -20,6 +26,13 @@ export interface StrategyConfig {
   // Donchian Channel
   donchianEntry: number;
   donchianExit: number;
+  // Trend Pullback Sniper (EMA Pullback in Trend)
+  pullbackFast?: number;
+  pullbackSlow?: number;
+  // Volatility Squeeze Breakout (BB inside Keltner Channel)
+  squeezePeriod?: number;
+  squeezeBbMult?: number;
+  squeezeKcMult?: number;
   // Execution & Risk
   initialCapital: number;
   positionPct: number; // 10 - 100
@@ -54,9 +67,14 @@ export const DEFAULT_STRATEGY_CONFIG: StrategyConfig = {
   bollMode: 'reversion',
   donchianEntry: 20,
   donchianExit: 10,
+  pullbackFast: 20,
+  pullbackSlow: 60,
+  squeezePeriod: 20,
+  squeezeBbMult: 2,
+  squeezeKcMult: 1.5,
   initialCapital: 10000,
   positionPct: 100,
-  feeBps: 10,
+  feeBps: 5,
   slippageBps: 5,
   stopLossPct: 3,
   takeProfitPct: 6,
@@ -104,6 +122,18 @@ export const STRATEGY_LIST: StrategyMeta[] = [
     name: '海龟唐奇安通道突破',
     shortName: '海龟突破',
     desc: '收盘突破 N 根 K 线新高入场，跌破 M 根 K 线新低离场',
+  },
+  {
+    id: 'trend_pullback',
+    name: '顺大势回踩狙击 (4H 推荐·双向)',
+    shortName: '顺势回踩',
+    desc: '不追高不抄底：多头趋势回踩快EMA收阳做多，空头趋势反弹触快EMA收阴做空（建议配4H+做空+ATR）',
+  },
+  {
+    id: 'vol_squeeze',
+    name: '波动率压缩爆发 (TTM Squeeze)',
+    shortName: '压缩爆发',
+    desc: '布林带收窄进入肯特纳通道蓄力后，首次放量突破中轨方向顺势入场，震荡期空仓防磨损',
   },
 ];
 
@@ -362,6 +392,69 @@ function generateRawSignals(
       } else {
         if (cPrev.close <= upPrev && cCur.close > upCur) signals[i] = 'buy';
         else if (cCur.close < midCur) signals[i] = 'sell';
+      }
+    }
+    return signals;
+  }
+
+  if (cfg.strategyId === 'trend_pullback') {
+    const fastP = Math.max(5, Math.round(cfg.pullbackFast || 20));
+    const slowP = Math.max(fastP + 5, Math.round(cfg.pullbackSlow || 60));
+    const fastMap = new Map(calculateEMA(candles, fastP).map((p) => [p.time, p.value]));
+    const slowMap = new Map(calculateEMA(candles, slowP).map((p) => [p.time, p.value]));
+    for (let i = slowP + 1; i < n; i++) {
+      const b = candles[i];
+      const f = fastMap.get(b.time);
+      const s = slowMap.get(b.time);
+      if (f === undefined || s === undefined) continue;
+      if (f > s && b.close > s && b.low <= f * 1.003 && b.close > f && b.close > b.open) {
+        signals[i] = 'buy';
+      } else if (f < s && b.close < s && b.high >= f * 0.997 && b.close < f && b.close < b.open) {
+        signals[i] = 'sell';
+      }
+    }
+    return signals;
+  }
+
+  if (cfg.strategyId === 'vol_squeeze') {
+    const p = Math.max(10, Math.round(cfg.squeezePeriod || 20));
+    const bbMult = Math.max(1, Number(cfg.squeezeBbMult) || 2);
+    const kcMult = Math.max(0.5, Number(cfg.squeezeKcMult) || 1.5);
+    const boll = calculateBollingerBands(candles, p, bbMult);
+    const upMap = new Map(boll.upper.map((pt) => [pt.time, pt.value]));
+    const midMap = new Map(boll.middle.map((pt) => [pt.time, pt.value]));
+    const lowMap = new Map(boll.lower.map((pt) => [pt.time, pt.value]));
+    const emaMap = new Map(calculateEMA(candles, p).map((pt) => [pt.time, pt.value]));
+    const atrMap = calculateATR(candles, p);
+
+    let wasSqueezed = false;
+    for (let i = p + 1; i < n; i++) {
+      const b = candles[i];
+      const bbUp = upMap.get(b.time);
+      const bbMid = midMap.get(b.time);
+      const bbLo = lowMap.get(b.time);
+      const ema = emaMap.get(b.time);
+      const atr = atrMap.get(b.time);
+      if (
+        bbUp === undefined ||
+        bbMid === undefined ||
+        bbLo === undefined ||
+        ema === undefined ||
+        atr === undefined
+      ) {
+        continue;
+      }
+      const kcUp = ema + kcMult * atr;
+      const kcLo = ema - kcMult * atr;
+      const squeezed = bbUp < kcUp && bbLo > kcLo;
+      if (squeezed) {
+        wasSqueezed = true;
+        continue;
+      }
+      if (wasSqueezed) {
+        wasSqueezed = false;
+        if (b.close > bbMid && b.close > candles[i - 1].close) signals[i] = 'buy';
+        else if (b.close < bbMid && b.close < candles[i - 1].close) signals[i] = 'sell';
       }
     }
     return signals;
@@ -895,6 +988,40 @@ export function optimizeStrategyParameters(
             patch: { bollPeriod: p, bollStd: std, bollMode: mode, trendFilterPeriod: tfp, ...r.patch },
           });
         }
+      }
+    }
+  } else if (baseCfg.strategyId === 'trend_pullback') {
+    const sets = [
+      [15, 50],
+      [20, 60],
+      [20, 80],
+      [25, 100],
+    ];
+    for (const [pf, ps] of sets) {
+      for (const r of [
+        { label: 'ATR1.8/3.6·双向', patch: { allowShort: true, useAtrStops: true, atrSlMult: 1.8, atrTpMult: 3.6, breakevenAt1R: false, trailingStopPct: 0 } },
+        { label: 'ATR2/4+保本·双向', patch: { allowShort: true, useAtrStops: true, atrSlMult: 2, atrTpMult: 4, breakevenAt1R: true, trailingStopPct: 0 } },
+        { label: 'ATR1.5/3+追踪2%·双向', patch: { allowShort: true, useAtrStops: true, atrSlMult: 1.5, atrTpMult: 3, breakevenAt1R: true, trailingStopPct: 2 } },
+      ]) {
+        grid.push({
+          label: `回踩(${pf}/${ps})·${r.label}`,
+          patch: { pullbackFast: pf, pullbackSlow: ps, trendFilterPeriod: 0, ...r.patch },
+        });
+      }
+    }
+  } else if (baseCfg.strategyId === 'vol_squeeze') {
+    const sets = [
+      [16, 2, 1.5],
+      [20, 2, 1.5],
+      [20, 2, 1.2],
+      [24, 2, 1.5],
+    ];
+    for (const [sp, bm, km] of sets) {
+      for (const r of riskOpts) {
+        grid.push({
+          label: `压缩(${sp},${bm}/${km})·双向·${r.label}`,
+          patch: { squeezePeriod: sp, squeezeBbMult: bm, squeezeKcMult: km, allowShort: true, ...r.patch },
+        });
       }
     }
   } else {

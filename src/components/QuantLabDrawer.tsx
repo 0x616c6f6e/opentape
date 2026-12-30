@@ -780,7 +780,31 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
               className="tv-slot-provider-select"
               style={{ height: 26 }}
               value={strategyConfig.strategyId}
-              onChange={(e) => onUpdateStrategy({ strategyId: e.target.value as StrategyId })}
+              onChange={(e) => {
+                const nextId = e.target.value as StrategyId;
+                if (nextId === 'trend_pullback') {
+                  onUpdateStrategy({
+                    strategyId: nextId,
+                    allowShort: true,
+                    confirmClose: true,
+                    useAtrStops: true,
+                    atrSlMult: 1.8,
+                    atrTpMult: 3.6,
+                    trendFilterPeriod: 0,
+                  });
+                } else if (nextId === 'vol_squeeze') {
+                  onUpdateStrategy({
+                    strategyId: nextId,
+                    allowShort: true,
+                    confirmClose: true,
+                    useAtrStops: true,
+                    atrSlMult: 2,
+                    atrTpMult: 4,
+                  });
+                } else {
+                  onUpdateStrategy({ strategyId: nextId });
+                }
+              }}
             >
               {STRATEGY_LIST.map((s) => (
                 <option key={s.id} value={s.id}>
@@ -919,6 +943,65 @@ export const QuantLabDrawer: React.FC<QuantLabDrawerProps> = ({
                     value={strategyConfig.donchianExit}
                     onChange={(e) =>
                       onUpdateStrategy({ donchianExit: Number(e.target.value) || 10 })
+                    }
+                  />
+                </label>
+              </>
+            )}
+
+            {strategyConfig.strategyId === 'trend_pullback' && (
+              <>
+                <label className="tv-qparam">
+                  <span>回踩EMA</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={60}
+                    value={strategyConfig.pullbackFast ?? 20}
+                    onChange={(e) =>
+                      onUpdateStrategy({ pullbackFast: Number(e.target.value) || 20 })
+                    }
+                  />
+                </label>
+                <label className="tv-qparam">
+                  <span>大势EMA</span>
+                  <input
+                    type="number"
+                    min={20}
+                    max={200}
+                    value={strategyConfig.pullbackSlow ?? 60}
+                    onChange={(e) =>
+                      onUpdateStrategy({ pullbackSlow: Number(e.target.value) || 60 })
+                    }
+                  />
+                </label>
+              </>
+            )}
+
+            {strategyConfig.strategyId === 'vol_squeeze' && (
+              <>
+                <label className="tv-qparam">
+                  <span>周期</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={60}
+                    value={strategyConfig.squeezePeriod ?? 20}
+                    onChange={(e) =>
+                      onUpdateStrategy({ squeezePeriod: Number(e.target.value) || 20 })
+                    }
+                  />
+                </label>
+                <label className="tv-qparam">
+                  <span>KC倍</span>
+                  <input
+                    type="number"
+                    step={0.1}
+                    min={0.5}
+                    max={3}
+                    value={strategyConfig.squeezeKcMult ?? 1.5}
+                    onChange={(e) =>
+                      onUpdateStrategy({ squeezeKcMult: Number(e.target.value) || 1.5 })
                     }
                   />
                 </label>

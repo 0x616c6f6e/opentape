@@ -166,6 +166,80 @@ function normalizePerpSymbol(exchangeId, rawSymbol) {
   return `${base}USDT`;
 }
 
+const binanceExchangeInfoCache = {
+  live: { ts: 0, map: new Map() },
+  testnet: { ts: 0, map: new Map() },
+};
+
+function countStepDecimals(stepStr) {
+  const s = String(stepStr || '').trim();
+  if (!s.includes('.')) return 0;
+  const trimmed = s.replace(/0+$/, '');
+  const dot = trimmed.indexOf('.');
+  return dot === -1 ? 0 : Math.max(0, trimmed.length - dot - 1);
+}
+
+export function formatByStep(value, stepSize, maxPrecision) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return '0';
+  const step = Number(stepSize);
+  const stepDec = step > 0 ? countStepDecimals(stepSize) : null;
+  const prec =
+    stepDec !== null && Number.isFinite(maxPrecision)
+      ? Math.min(stepDec, maxPrecision)
+      : stepDec !== null
+      ? stepDec
+      : Number.isFinite(maxPrecision)
+      ? maxPrecision
+      : 3;
+  const quantized = step > 0 ? Math.floor((num + 1e-12) / step) * step : num;
+  return Number(quantized.toFixed(prec)).toFixed(prec);
+}
+
+async function getBinanceSymbolRules(symbol, testnet, httpRequestFn) {
+  const bucket = testnet ? binanceExchangeInfoCache.testnet : binanceExchangeInfoCache.live;
+  const now = Date.now();
+  if (bucket.map.size > 0 && now - bucket.ts < 30 * 60 * 1000) {
+    return bucket.map.get(symbol) || null;
+  }
+  const host = testnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
+  try {
+    const res = await httpRequestFn(`${host}/fapi/v1/exchangeInfo`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      timeoutMs: 10000,
+    });
+    if (res.status >= 200 && res.status < 300) {
+      const json = JSON.parse(res.text || '{}');
+      const nextMap = new Map();
+      for (const sym of json?.symbols || []) {
+        if (!sym?.symbol) continue;
+        const filters = Array.isArray(sym.filters) ? sym.filters : [];
+        const lot =
+          filters.find((f) => f.filterType === 'MARKET_LOT_SIZE') ||
+          filters.find((f) => f.filterType === 'LOT_SIZE');
+        const priceFilter = filters.find((f) => f.filterType === 'PRICE_FILTER');
+        const minNotionalFilter = filters.find((f) => f.filterType === 'MIN_NOTIONAL');
+        nextMap.set(sym.symbol, {
+          quantityPrecision: Number(sym.quantityPrecision),
+          pricePrecision: Number(sym.pricePrecision),
+          stepSize: lot?.stepSize || '',
+          minQty: parseFloat(lot?.minQty) || 0,
+          tickSize: priceFilter?.tickSize || '',
+          minNotional: parseFloat(minNotionalFilter?.notional) || 0,
+        });
+      }
+      if (nextMap.size > 0) {
+        bucket.ts = now;
+        bucket.map = nextMap;
+      }
+    }
+  } catch {
+    // Fallback to safe defaults if exchangeInfo temporarily unreachable
+  }
+  return bucket.map.get(symbol) || null;
+}
+
 export async function fetchExchangeAccountSnapshot(opts, httpRequestFn) {
   const { exchangeId = 'bybit', apiKey, apiSecret, passphrase = '', testnet = true } = opts;
   if (!apiKey || !apiSecret) {
@@ -662,6 +736,31 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
   );
 
   if (ex === 'binance') {
+    const rules = await getBinanceSymbolRules(inst, testnet, httpRequestFn);
+    const binanceQtyStr = rules
+      ? formatByStep(rawQty, rules.stepSize, rules.quantityPrecision)
+      : formatByStep(rawQty, rawQty >= 1 ? '0.01' : '0.001', rawQty >= 1 ? 2 : 3);
+    const finalQty = Number(binanceQtyStr);
+    if (!Number.isFinite(finalQty) || finalQty <= 0 || (rules?.minQty && finalQty < rules.minQty)) {
+      const minNeedUsd = rules?.minQty ? Math.ceil(rules.minQty * execRefPx) : 0;
+      throw new Error(
+        `下单数量 ${binanceQtyStr} 低于币安 ${inst} 最小下单量 (${rules?.minQty || 'minQty'}${
+          minNeedUsd > 0 ? `，约需 $${minNeedUsd}` : ''
+        })，请适当调高名义金额`
+      );
+    }
+    if (rules?.minNotional && finalQty * execRefPx < rules.minNotional * 0.99) {
+      throw new Error(
+        `合约名义价值 $${(finalQty * execRefPx).toFixed(2)} 低于币安 ${inst} 最小名义门槛 ($${
+          rules.minNotional
+        })，请将名义金额调至 ≥ $${Math.ceil(rules.minNotional)}`
+      );
+    }
+    const fmtBinPx = (px) =>
+      rules
+        ? formatByStep(px, rules.tickSize, rules.pricePrecision)
+        : Number(px.toFixed(px >= 100 ? 1 : px >= 1 ? 3 : 5)).toString();
+
     const orderSide = side === 'short' ? 'SELL' : 'BUY';
     const closeSide = side === 'short' ? 'BUY' : 'SELL';
     const orderBody = isLimit
@@ -670,14 +769,14 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
           side: orderSide,
           type: 'LIMIT',
           timeInForce: 'GTC',
-          price: limitPxStr,
-          quantity: qtyStr,
+          price: fmtBinPx(execRefPx),
+          quantity: binanceQtyStr,
         }
       : {
           symbol: inst,
           side: orderSide,
           type: 'MARKET',
-          quantity: qtyStr,
+          quantity: binanceQtyStr,
         };
     const resp = await sendSignedExchangeRequest(
       buildExchangeSignedRequest({
@@ -707,7 +806,7 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
               symbol: inst,
               side: closeSide,
               type: 'STOP_MARKET',
-              stopPrice: Number(stopLoss.toFixed(4)),
+              stopPrice: fmtBinPx(stopLoss),
               closePosition: 'true',
             },
           }),
@@ -731,7 +830,7 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
               symbol: inst,
               side: closeSide,
               type: 'TAKE_PROFIT_MARKET',
-              stopPrice: Number(takeProfit.toFixed(4)),
+              stopPrice: fmtBinPx(takeProfit),
               closePosition: 'true',
             },
           }),
@@ -752,7 +851,7 @@ export async function placeCappedExchangeOrder(opts, httpRequestFn) {
       orderType: isLimit ? 'limit' : 'market',
       leverage: lev,
       marginMode,
-      qty: qtyStr,
+      qty: binanceQtyStr,
       notionalUsd: usd,
       ...(warnings.length > 0 ? { warning: warnings.join(' | ') } : {}),
     };
